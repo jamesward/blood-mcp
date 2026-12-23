@@ -48,7 +48,7 @@ priv fn grade(version: str, args: Vec<str>) -> (i64, str) needs { testcontainers
 @timeout(ms: 900000)
 test "conformance: the 2025-11-25 server scenarios pass" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_kit_image(KIT_VERSION)?
         let (code, output) = grade(KIT_VERSION, ["--spec-version", "2025-11-25"])?
         if code != 0 { let _ = dbg(output) }
@@ -59,7 +59,7 @@ test "conformance: the 2025-11-25 server scenarios pass" {
 @timeout(ms: 900000)
 test "conformance: SSE polling resumes a closed stream (SEP-1699)" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_kit_image(KIT_VERSION)?
         let (code, output) = grade(KIT_VERSION, ["--scenario", "server-sse-polling", "--verbose"])?
         let output = dbg(output)
@@ -71,7 +71,7 @@ test "conformance: SSE polling resumes a closed stream (SEP-1699)" {
 @timeout(ms: 900000)
 test "conformance: the 2026-07-28 server requirements pass" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_kit_image(MODERN_KIT_VERSION)?
         let (code, output) = grade(MODERN_KIT_VERSION, ["--requirements", "2026-07-28"])?
         let _ = dbg(output.clone())
@@ -93,7 +93,7 @@ const TASK_SCENARIOS: [str; 10] = [
 @timeout(ms: 1800000)
 test "conformance: the Tasks extension scenarios pass" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_kit_image(MODERN_KIT_VERSION)?
         for scenario in TASK_SCENARIOS {
             let (code, output) = grade(MODERN_KIT_VERSION, ["--scenario", scenario.clone(), "--force", "--spec-version", "2026-07-28"])?
@@ -110,7 +110,7 @@ const SKILL_SCENARIOS: [str; 3] = ["sep-2640-skills-enumeration", "sep-2640-skil
 @timeout(ms: 1800000)
 test "conformance: the Skills extension scenarios pass" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_kit_image(MODERN_KIT_VERSION)?
         for version in ["2025-11-25", "2026-07-28"] {
             for scenario in SKILL_SCENARIOS {

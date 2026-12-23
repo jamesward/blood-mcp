@@ -138,7 +138,7 @@ priv fn round_trip(lines: Vec<str>) -> bool needs { mcp.Webhooks } {
 @timeout(ms: 1200000)
 test "events interop: the AI SDK, TanStack AI and Mastra clients over webhooks (KnownClients)" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.EventBuffer.Memory(600_000, 1_000), mcp.conformance.Incidents, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Webhooks.Memory(interop_hooks()), std.Log.Null } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_events_js_image()?
         for sdk in ["ai-sdk", "tanstack", "mastra"] {
             let lines = run_events_probe(events_server(.KnownClients), "blood-mcp-events-js:1", [sdk.clone()])?
@@ -151,7 +151,7 @@ test "events interop: the AI SDK, TanStack AI and Mastra clients over webhooks (
 @timeout(ms: 1200000)
 test "events interop: by default Mastra's events/subscribe without Mcp-Name is refused, as SEP-3415 says" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.EventBuffer.Memory(600_000, 1_000), mcp.conformance.Incidents, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Webhooks.Memory(interop_hooks()), std.Log.Null } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_events_js_image()?
         let lines = run_events_probe(events_server(.Spec), "blood-mcp-events-js:1", ["mastra"])?
         let _ = dbg(lines.clone())
@@ -164,7 +164,7 @@ test "events interop: by default Mastra's events/subscribe without Mcp-Name is r
 @timeout(ms: 1800000)
 test "events interop: the Python MCP SDK's Events client (PR 3822) over webhooks, to the spec" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.EventBuffer.Memory(600_000, 1_000), mcp.conformance.Incidents, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Webhooks.Memory(interop_hooks()), std.Log.Null } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_events_python_image()?
         let lines = run_events_probe(events_server(.Spec), "blood-mcp-events-python:${PYTHON_SDK_COMMIT}", [])?
         let _ = dbg(lines.clone())
