@@ -4,6 +4,10 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 The repository is a workspace: the `mcp` package at the root, and `conformance/`, the conformance server and client programs. They're a package of their own because only a project's own root may wire `std.tasks.PoolTasks`, and `mcp` is fetched by other projects. Grants live in `workspace.blood`.
 
+## Skills
+
+Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file records only project facts and exceptions. For the Blood language, follow the `blood` Skill; for design, domain modeling, effects and testing strategy, follow `zen-of-james`. They come from the `skills` MCP server (in `.mcp.json` and `.kiro/settings/mcp.json`), which serves the `blood` Skill at the version of the `toolchain:` pin. Read the relevant ones before working.
+
 ## Dependencies
 
 blood-testcontainers comes from GitHub (`.Git`, branch `main`, pinned by `package.lock`). After
@@ -29,3 +33,7 @@ a change there is pushed, run `blood pkg update testcontainers` here.
 - `blood check` and `blood lint` must stay clean for this package before a commit. `blood-lint.json` allows
   `unwired_export`: the conformance mains make lint treat this library as a binary, and its public API is
   the product.
+
+## Maintenance routine
+
+`.factory/MAINTENANCE.md`, run by a scheduled routine.

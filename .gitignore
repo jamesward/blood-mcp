@@ -15,8 +15,5 @@ flake.lock
 .blood/
 target/
 
-# Agent skills extracted from the local toolchain
-.kiro/skills/
-
 # IDE
 .idea/
