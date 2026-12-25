@@ -488,3 +488,68 @@ test "http: a program route on MCP's POST ends serving at once" {
         assert std.sys.Clock.now() - start < 5_000_000_000
     }
 }
+
+/// A server per `/{owner}/{repo}`, named by its path; `/gone/*` is refused.
+priv layer TestServers: mcp.Servers {
+    fn server(base: mcp.Server, req: mcp.ServerRequest) -> mcp.Server fails { mcp.Refusal } {
+        if req.path.starts_with("/gone/") { fail mcp.Refusal { status: 404, message: "no ${req.path}", headers: "X-Why: ${req.header("x-why") ?? "-"}\r\n" } }
+        let path = req.path.clone()
+        let name = path[1..path.len()].clone().replace("/", "-").lower()
+        let skill = (try mcp.skill("skill://${name}", [mcp.SkillFile.text("SKILL.md", "---\nname: ${name}\ndescription: d\n---\n")])).ok() ?? fail mcp.Refusal { status: 500, message: "bad skill" }
+        mcp.Server { skills: [skill], ..base.clone() }
+    }
+}
+
+priv layer TestServersRoutes: mcp.Routes needs { mcp.Features, mcp.Servers, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn serve(r: mcp.Reactor) {
+        provide { TestSiteLive, TestSite.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor_for(r) }
+    }
+}
+
+test "http: a server chosen by the request's path" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None, mcp.TokenVerifier.None, TestServers, TestServersRoutes } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = mcp.Server { info: mcp.Implementation { name: "many", version: "1" } }
+        let listing = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"skills/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}}"
+        let (one, two, gone, shallow, get, health) = scope {
+            let server = fork { mcp.serve_http_with(base, mcp.HttpConfig { path: "/{owner}/{repo}", more_paths: ["/{owner}/{repo}/*ref"], workers: 2 }, .None, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let headers = "Host: localhost\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: skills/list\r\nX-Why: test\r\n${ACCEPT_BOTH}Content-Length: ${listing.len()}\r\nConnection: close\r\n\r\n${listing}"
+            let one = exchange(port, "POST /acme/one HTTP/1.1\r\n${headers}")
+            let two = exchange(port, "POST /acme/two/feature/x HTTP/1.1\r\n${headers}")
+            let gone = exchange(port, "POST /gone/x HTTP/1.1\r\n${headers}")
+            let shallow = exchange(port, "POST /acme HTTP/1.1\r\n${headers}")
+            let get = exchange(port, "GET /acme/one HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n")
+            let health = exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            (one, two, gone, shallow, get, health)
+        }
+        assert one.status == 200
+        assert one.body.contains("skill://acme-one/SKILL.md")
+        assert !one.body.contains("acme-two")
+        assert two.body.contains("skill://acme-two-feature-x/SKILL.md")
+        assert gone.status == 404
+        assert gone.body.contains("no /gone/x")
+        assert gone.body.contains("\"id\":1")
+        assert gone.head.contains("X-Why: test")
+        assert shallow.status == 404
+        // MCP's, without a session.
+        assert get.status == 400
+        assert health.status == 200
+    }
+}
+
+test "http: a path pattern fits as pkg/http routes it" {
+    assert mcp.path_matches("/mcp", "/mcp")
+    assert !mcp.path_matches("/mcp", "/mcp/x")
+    assert mcp.path_matches("/{a}/{b}", "/x/y")
+    assert !mcp.path_matches("/{a}/{b}", "/x/")
+    assert !mcp.path_matches("/{a}/{b}", "/x")
+    assert !mcp.path_matches("/{a}/{b}", "/x/y/z")
+    assert mcp.path_matches("/{a}/{b}/*c", "/x/y/z/w")
+    assert mcp.path_matches("/{a}/{b}/*c", "/x/y/")
+    assert !mcp.path_matches("/{a}/{b}/*c", "/x/y")
+    assert mcp.path_matches("/v{n}.json", "/v2.json")
+    assert !mcp.path_matches("/v{n}.json", "/v.json")
+}

@@ -3,8 +3,7 @@
 namespace mcp
 
 /// Answers a 2026-07-28 POST.
-priv fn mcp.respond_modern(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, msg: mcp.Incoming, principal: str) -> http.Outcome needs { mcp.Features } {
-    let server = w.server
+priv fn mcp.respond_modern(server: mcp.Server, conn: u64, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, msg: mcp.Incoming, principal: str) -> http.Outcome needs { mcp.Features } {
     if msg.kind is .Response {
         return respond_rpc_error(400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "a 2026-07-28 client sends no responses" }, "")
     }
@@ -25,15 +24,15 @@ priv fn mcp.respond_modern(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.
         if asked.get_view("taskIds").is_some() && !declared {
             return respond_with(400, "application/json", mcp.error_response(msg.id, mcp.tasks_required()), "")
         }
-        return listen(server, w.conn, table, msg)
+        return listen(server, conn, table, msg)
     }
     if msg.method == "events/stream" {
-        return stream_events(server, w.conn, jobs, table, msg, principal)
+        return stream_events(server, conn, jobs, table, msg, principal)
     }
     if streams_messages(msg.method) && (!mcp.progress_token(msg.params).is_empty() || !meta.log_level.is_empty()) {
         let stream = mcp.Sessions.open_stream("", .Events)
         if !principal.is_empty() { mcp.Sessions.set_principal("", stream, principal) }
-        track(table, w.conn, stream, .Modern)
+        track(table, conn, stream, .Modern)
         let _ = jobs.send(Job.Modern { server: server.clone(), stream, msg: msg.clone(), meta, streaming: true })
         return respond_stream(stream)
     }
@@ -41,7 +40,7 @@ priv fn mcp.respond_modern(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.
     // a call that may become a task runs on a runner, and this worker waits for its answer.
     let stream = mcp.Sessions.open_stream("", .Reply)
     if !principal.is_empty() { mcp.Sessions.set_principal("", stream, principal) }
-    track(table, w.conn, stream, .Waiting)
+    track(table, conn, stream, .Waiting)
     if msg.method == "tools/call" && (server.tasks || !server.deferred_task_tools.is_empty()) {
         let _ = jobs.send(Job.Modern { server: server.clone(), stream, msg: msg.clone(), meta, streaming: false })
         let answer = loop {
@@ -50,13 +49,13 @@ priv fn mcp.respond_modern(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.
             if mcp.Sessions.peer_gone(stream) || std.tasks.scope_cancelled() { break Option<mcp.Answer>.None }
             std.sys.Clock.sleep(std.time.millis(1))
         }
-        untrack(table, w.conn)
+        untrack(table, conn)
         mcp.Sessions.let_go(stream)
         let .Some(a) = answer else { return http.Outcome.Abort }
         return respond_with(a.status, "application/json", a.body, "")
     }
     let reply = mcp.handle_modern(server, stream, msg, meta)
-    untrack(table, w.conn)
+    untrack(table, conn)
     mcp.Sessions.drop_stream(stream)
     respond_with(reply.status, "application/json", reply.body, "")
 }

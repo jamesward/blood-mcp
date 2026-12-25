@@ -185,6 +185,7 @@ On 2026-07-28:
 | `max_connections` | `4096` | Connections open at once, idle ones included. Past it, new connections wait in the listen backlog. |
 | `max_body` | 4 MiB | The largest request body. |
 | `retry_ms` | `500` | The `retry` a stream asks clients to wait before reconnecting. |
+| `more_paths` | `[]` | More endpoint paths or patterns (see [Many endpoints](#many-endpoints-from-one-process)). |
 | `on_tie` | `.Mcp` | Who answers a `GET` of `path` that the site has a route for too, when its `Accept` ranks `text/event-stream` as high as anything else (see [Mounting](#mounting-in-a-sites-own-routes)). |
 
 `listen_local` binds `127.0.0.1` only. A request whose `Host` or `Origin` names a host not in
@@ -240,6 +241,29 @@ provide { SiteRoutes } {
 - MCP's `GET` and `DELETE` are answered on the reactor thread (on a worker with `auth`, since
   checking a token may block), and so are the site's routes unless they ask for
   `body_plan: .Worker`. Those run on the `http.WorkerHandler` provided.
+
+### Many endpoints from one process
+
+`config.path` (and each of `config.more_paths`) may be a pkg/http route pattern, such as
+`/{owner}/{repo}` or `/docs/*rest`. An `mcp.Servers` layer then chooses the `mcp.Server` that
+answers each `POST` from its path and headers, and the site's `mcp.Routes` layer calls
+`mcp.serve_reactor_for(r)` instead of `mcp.serve_reactor(r)`:
+
+```blood
+priv layer Teams: mcp.Servers {
+    fn server(base: mcp.Server, req: mcp.ServerRequest) -> mcp.Server fails { mcp.Refusal } {
+        if req.path != "/teams/red" { fail mcp.Refusal { status: 404, message: "no such team" } }
+        mcp.Server { instructions: "Red team's server", ..base.clone() }
+    }
+}
+```
+
+- `base` is the server given to `serve_http_with`. `server` runs on a worker for every message,
+  so it may block; cache what is slow to find.
+- An `mcp.Refusal` is answered with its HTTP status and a JSON-RPC error.
+- Only the server varies (its info, instructions, skills and settings). The feature layers and
+  the sessions are shared by every endpoint, so a 2025-11-25 session opened at one path is
+  accepted at another.
 
 ## While a request runs
 

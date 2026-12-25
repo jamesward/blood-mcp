@@ -6,8 +6,11 @@ namespace mcp
 
 /// Settings for `serve_http`.
 pub struct mcp.HttpConfig {
-    /// The MCP endpoint's path.
+    /// The MCP endpoint's path, or a pkg/http route pattern (`/{org}/{repo}`, `/docs/*rest`)
+    /// for a program that serves many endpoints (`mcp.serve_reactor_for`).
     pub path: str = "/mcp"
+    /// More paths or patterns served like `path`.
+    pub more_paths: Vec<str> = []
     /// How many handlers run at once. A stream holds a worker only while its handler (or an
     /// Events check) runs; connections, idle or streaming, are the reactors'.
     pub workers: u64 = 16
@@ -86,6 +89,48 @@ pub fn mcp.serve_http_auth(server: mcp.Server, config: mcp.HttpConfig, auth: mcp
 /// `http.WorkerHandler` there, and calls `mcp.serve_reactor(r)` under them.
 pub shareable service mcp.Routes {
     fn serve(r: mcp.Reactor);
+}
+
+/// What an `mcp.Servers` layer knows of the request it chooses a server for.
+pub struct mcp.ServerRequest {
+    /// The request's path as sent (percent-encoded), without its query.
+    pub path: str
+    pub query: str
+    /// Every header, its name in lower case and its value trimmed, in order.
+    pub headers: Vec<(str, str)>
+}
+
+/// The value of header `name` (lower case), or `None`. Of a repeated header, the last.
+pub fn mcp.ServerRequest.header(r: mcp.ServerRequest, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (n, v) in r.headers {
+        if n == name { found = .Some(v.clone()) }
+    }
+    found
+}
+
+/// Why no server answers a request: the HTTP status, and the JSON-RPC error's message.
+pub struct mcp.Refusal {
+    pub status: u16
+    pub message: str
+    /// Extra response header lines, each ending in `\r\n`.
+    pub headers: str = ""
+}
+
+/// Chooses the `mcp.Server` that answers a `POST`, for a program that serves many endpoints
+/// from one process (`HttpConfig.path` is a pattern). `base` is the server given to
+/// `serve_http_with`: answer it with what differs, such as `skills`. Runs on a worker, for
+/// every message, so it may block, and should cache what is slow to find.
+///
+/// It chooses only the server. The feature layers and sessions are the program's, shared by
+/// every endpoint: a 2025-11-25 session opened at one path is accepted at another.
+pub shareable service mcp.Servers {
+    fn server(base: mcp.Server, req: mcp.ServerRequest) -> mcp.Server from {} fails { mcp.Refusal };
+}
+
+/// One server for every request.
+pub layer mcp.Servers.One: mcp.Servers {
+    fn server(base: mcp.Server, _req: mcp.ServerRequest) -> mcp.Server { base.clone() }
 }
 
 /// No routes of the program's own.
@@ -219,6 +264,11 @@ priv fn mcp.run_reactor(server: mcp.Server, config: mcp.HttpConfig, auth: Option
 /// pool of its own (pkg/http binds a pool to one reactor), until the scope is cancelled or the
 /// listener fails. For `mcp.Routes.serve`.
 pub fn mcp.serve_reactor(r: mcp.Reactor) needs { mcp.Features, mcp.TokenVerifier, http.Exchange, http.WorkerHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { mcp.Servers.One } { mcp.serve_reactor_for(r) }
+}
+
+/// `serve_reactor`, with the server for each `POST` chosen by the program's `mcp.Servers`.
+pub fn mcp.serve_reactor_for(r: mcp.Reactor) needs { mcp.Features, mcp.Servers, mcp.TokenVerifier, http.Exchange, http.WorkerHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let server = r.server
     let config = r.config
     let auth = r.auth
@@ -414,21 +464,62 @@ priv fn mcp.push_clock(jobs: std.sync.Channel<Job>, pushes: std.sync.Shared<std.
 }
 
 /// The first of MCP's route ids, above any a program's routes take.
-priv const MCP_ROUTE_BASE: u32 = 0xFFFF_FF00
-priv const MCP_POST: u32 = 0xFFFF_FF00
-priv const MCP_GET: u32 = 0xFFFF_FF01
-priv const MCP_DELETE: u32 = 0xFFFF_FF02
-priv const MCP_METADATA: u32 = 0xFFFF_FF03
-priv const MCP_METADATA_WELL_KNOWN: u32 = 0xFFFF_FF04
+priv const MCP_ROUTE_BASE: u32 = 0xFFFF_0000
+priv const MCP_METADATA: u32 = 0xFFFF_0000
+priv const MCP_METADATA_WELL_KNOWN: u32 = 0xFFFF_0001
+/// From here up, three for each endpoint path: its `POST`, `GET` and `DELETE`.
+priv const MCP_ENDPOINTS: u32 = 0xFFFF_0002
+
+/// `config`'s endpoint paths and patterns.
+priv fn mcp.endpoint_paths(config: mcp.HttpConfig) -> Vec<str> {
+    let out: Vec<str> = [config.path.clone()]
+    for p in config.more_paths { out.push(p.clone()) }
+    out
+}
+
+/// Whether `path` is one of `config`'s endpoints.
+priv fn mcp.is_endpoint(config: mcp.HttpConfig, path: str) -> bool {
+    if mcp.path_matches(config.path, path) { return true }
+    for p in config.more_paths {
+        if mcp.path_matches(p, path) { return true }
+    }
+    false
+}
+
+/// Whether `path` (raw) fits the pkg/http route pattern `pattern`: `{name}` stands for one
+/// segment that isn't empty, with text around it or not, and a last `*name` for the rest.
+pub fn mcp.path_matches(pattern: str, path: str) -> bool {
+    if pattern == path { return true }
+    let want = pattern.split("/")
+    let got = path.split("/")
+    for i in 0..want.len() {
+        if i > 0 && i + 1 == want.len() && want[i].starts_with("*") { return got.len() > i }
+        if i >= got.len() { return false }
+        let open = (try want[i].find("{")).ok()
+        let close = (try want[i].find("}")).ok()
+        if open is .Some(a) && close is .Some(b) {
+            let before = want[i][0..a].clone()
+            let after = want[i][b + 1..want[i].len()].clone()
+            if got[i].len() <= before.len() + after.len() || !got[i].starts_with(before) || !got[i].ends_with(after) { return false }
+        } else if want[i] != got[i] {
+            return false
+        }
+    }
+    want.len() == got.len()
+}
 
 /// MCP's routes, after the program's in `b`. A `GET` or `DELETE` the program has already is
 /// shared: its route serves both.
 priv fn mcp.add_routes(mut b: http.RouterBuilder, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>) fails { http.RouteConflict } {
-    b.add_with_plan(.Post, config.path, MCP_POST, http.BodyPlan.Worker {})?
     // Answered on the reactor, unless checking a token may block.
     let plan = if auth.is_some() { http.BodyPlan.Worker {} } else { http.BodyPlan.Buffer {} }
-    mcp.add_unless_taken(mut b, .Get, config.path, MCP_GET, plan)?
-    mcp.add_unless_taken(mut b, .Delete, config.path, MCP_DELETE, plan)?
+    let id = MCP_ENDPOINTS
+    for path in mcp.endpoint_paths(config) {
+        b.add_with_plan(.Post, path, id, http.BodyPlan.Worker {})?
+        mcp.add_unless_taken(mut b, .Get, path, id + 1, plan)?
+        mcp.add_unless_taken(mut b, .Delete, path, id + 2, plan)?
+        id += 3
+    }
     if auth is .Some(a) {
         let own = path_of(mcp.resource_metadata_url(a.resource))
         mcp.add_unless_taken(mut b, .Get, own, MCP_METADATA, http.BodyPlan.Buffer {})?
@@ -455,7 +546,7 @@ priv fn mcp.is_mcp_request(config: mcp.HttpConfig, req: http.Request) -> bool {
     let head = req.head()
     let target = mcp.span_text(rx, head.target)
     let q = (try target.find("?")).ok() ?? target.len()
-    if target[0..q] != config.path { return false }
+    if !mcp.is_endpoint(config, target[0..q]) { return false }
     let headers = mcp.header_lines(mcp.span_text(rx, head.headers))
     match head.method {
         .Get => mcp.prefers_stream(mcp.header_in(headers, "accept"), config.on_tie),
@@ -506,7 +597,7 @@ priv fn mcp.quality(fields: Vec<str>) -> u64 {
 /// program's; its `GET` and `DELETE` are answered here (its `POST` goes to the workers), its
 /// streams are sent from their outboxes, and a connection's end is passed on to its stream.
 /// Everything else is the program's.
-priv layer McpExchange(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, shard: u64): http.Exchange needs { http.Exchange, mcp.Features, mcp.TokenVerifier, std.sys.Clock, std.sys.Random } {
+priv layer McpExchange(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, shard: u64): http.Exchange needs { http.Exchange, mcp.Features, mcp.Servers, mcp.TokenVerifier, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         mcp.add_routes(mut b, config, auth)?
@@ -645,7 +736,7 @@ priv fn mcp.respond_stream(stream: u64) -> http.Outcome {
 
 /// The worker pool's side, wrapping the program's `http.WorkerHandler`: MCP's requests, and
 /// the program's `BodyPlan.Worker` routes.
-priv layer McpWorker(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, shard: u64): http.WorkerHandler needs { http.WorkerHandler, mcp.Features, mcp.TokenVerifier, std.sys.Clock, std.sys.Random } {
+priv layer McpWorker(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, shard: u64): http.WorkerHandler needs { http.WorkerHandler, mcp.Features, mcp.Servers, mcp.TokenVerifier, std.sys.Clock, std.sys.Random } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if !mcp.is_mcp_request(config, req) { return http.WorkerHandler.handle(meta, mut req, body) }
         let r = mcp.request_of(req)
@@ -673,12 +764,12 @@ priv fn mcp.untrack(table: std.sync.Shared<std.sync.Mutex<ConnTable>>, conn: u64
 }
 
 /// Answers `req`.
-priv fn mcp.respond(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest) -> http.Outcome needs { mcp.Features, mcp.TokenVerifier } {
+priv fn mcp.respond(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest) -> http.Outcome needs { mcp.Features, mcp.Servers, mcp.TokenVerifier } {
     let config = w.config
     if w.auth is .Some(a) && req.method is .Get | .Head && is_metadata_path(a, req.path) {
         return mcp.respond_with(200, "application/json", mcp.resource_metadata(a), "Access-Control-Allow-Origin: *\r\n")
     }
-    if req.path != config.path { return mcp.respond_plain(404, "not found", "") }
+    if !mcp.is_endpoint(config, req.path) { return mcp.respond_plain(404, "not found", "") }
     if !mcp.host_allowed(config, mcp.host_of_authority(req.host)) {
         return mcp.respond_rpc_error(403, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Host not allowed" }, "")
     }
@@ -722,8 +813,7 @@ priv fn mcp.respond(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<
     }
 }
 
-priv fn mcp.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, principal: str) -> http.Outcome needs { mcp.Features } {
-    let server = w.server
+priv fn mcp.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, principal: str) -> http.Outcome needs { mcp.Features, mcp.Servers } {
     let config = w.config
     if !(req.accept.contains("application/json") && req.accept.contains("text/event-stream")) && !req.accept.contains("*/*") {
         return mcp.respond_rpc_error(406, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Accept must list application/json and text/event-stream" }, "")
@@ -734,7 +824,12 @@ priv fn mcp.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Sh
     let msg = mcp.parse(req.body) catch {
         e => return mcp.respond_rpc_error(400, e, ""),
     }
-    if mcp.is_modern(msg, req.protocol) { return respond_modern(w, jobs, table, req, msg, principal) }
+    let found = try mcp.Servers.server(w.server, mcp.ServerRequest { path: req.path.clone(), query: req.query.clone(), headers: req.headers.clone() })
+    let server = match found {
+        .Ok(s) => s,
+        .Err(e) => return mcp.respond_with(e.status, "application/json", mcp.error_response(if msg.id.is_empty() { "null" } else { msg.id.clone() }, mcp.RpcError { code: mcp.INVALID_REQUEST, message: e.message.clone() }), e.headers),
+    }
+    if mcp.is_modern(msg, req.protocol) { return respond_modern(server, w.conn, jobs, table, req, msg, principal) }
     if !req.protocol.is_empty() && !mcp.supports_version(req.protocol) {
         return mcp.respond_rpc_error(400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
     }

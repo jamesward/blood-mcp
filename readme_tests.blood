@@ -445,3 +445,19 @@ test "readme: MCP mounted at a site's root shares GET / with its page" {
         assert call.starts_with("HTTP/1.1 400")
     }
 }
+
+priv layer Teams: mcp.Servers {
+    fn server(base: mcp.Server, req: mcp.ServerRequest) -> mcp.Server fails { mcp.Refusal } {
+        if req.path != "/teams/red" { fail mcp.Refusal { status: 404, message: "no such team" } }
+        mcp.Server { instructions: "Red team's server", ..base.clone() }
+    }
+}
+
+test "readme: a server for each path" {
+    provide { Teams } {
+        let base = mcp.Server { info: mcp.Implementation { name: "teams", version: "1" } }
+        let red = mcp.Servers.server(base, mcp.ServerRequest { path: "/teams/red", query: "", headers: [] })?
+        assert red.instructions == "Red team's server"
+        assert (try mcp.Servers.server(base, mcp.ServerRequest { path: "/teams/x", query: "", headers: [] })).is_err()
+    }
+}
