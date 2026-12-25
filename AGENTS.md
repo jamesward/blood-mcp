@@ -32,7 +32,8 @@ a change there is pushed, run `blood pkg update testcontainers` here.
 - `blood build conformance.server.main -o /tmp/mcp-cs` builds the fixtures as a server on `$PORT`, for running single kit scenarios by hand.
 - `blood check` and `blood lint` must stay clean for this package before a commit. `blood-lint.json` allows
   `unwired_export`: the conformance mains make lint treat this library as a binary, and its public API is
-  the product.
+  the product. It also allows `sleep_in_test`: the tests that sleep poll for another task's output or
+  wait out real connection timeouts, which a test clock would skip.
 
 ## Maintenance routine
 

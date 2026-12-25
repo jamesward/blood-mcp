@@ -405,7 +405,7 @@ priv layer SiteLive: readme.Site {
 /// The site's routes, on each reactor thread.
 priv layer SiteRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn serve(r: mcp.Reactor) {
-        provide { SiteLive, readme.Site.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+        provide { SiteLive, readme.Site.Http.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
     }
 }
 

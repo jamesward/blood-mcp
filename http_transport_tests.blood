@@ -238,7 +238,7 @@ priv layer TestSiteLive: TestSite {
 /// The site's routes on each reactor.
 priv layer TestSiteRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn serve(r: mcp.Reactor) {
-        provide { TestSiteLive, TestSite.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+        provide { TestSiteLive, TestSite.Http.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
     }
 }
 
@@ -441,7 +441,7 @@ priv layer BlockGate: http.Exchange needs { http.Exchange } {
 
 priv layer BlockedSiteRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn serve(r: mcp.Reactor) {
-        provide { TestSiteLive, TestSite.App, http.Exchange.FromApp, BlockGate, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+        provide { TestSiteLive, TestSite.Http.App, http.Exchange.FromApp, BlockGate, http.WorkerHandler.None } { mcp.serve_reactor(r) }
     }
 }
 
@@ -475,7 +475,7 @@ priv layer TestClashLive: TestClash {
 
 priv layer ClashRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn serve(r: mcp.Reactor) {
-        provide { TestClashLive, TestClash.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+        provide { TestClashLive, TestClash.Http.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
     }
 }
 
@@ -502,7 +502,7 @@ priv layer TestServers: mcp.Servers {
 
 priv layer TestServersRoutes: mcp.Routes needs { mcp.Features, mcp.Servers, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn serve(r: mcp.Reactor) {
-        provide { TestSiteLive, TestSite.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor_for(r) }
+        provide { TestSiteLive, TestSite.Http.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor_for(r) }
     }
 }
 
