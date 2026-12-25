@@ -36,13 +36,18 @@ priv fn mcp.stdio_read(server: mcp.Server, queue: std.sync.Channel<str>) needs {
     let buf = std.bytes.Bytes.new()
     loop {
         let n = std.sys.Stdio.read_in(mut buf) ?? 0
-        let text = std.text.from_utf8_lossy(buf.view_of())
-        let lines = text.split("\n")
-        // The last piece has no newline yet (or is empty): keep it for the next read.
-        let rest = if n == 0 { "" } else { lines[lines.len() - 1].clone() }
-        let complete = if n == 0 { lines.len() } else { lines.len() - 1 }
-        for i in 0..complete {
-            let line = lines[i].trim()
+        // Only whole lines are decoded: a read can end inside a multi-byte character. What follows
+        // the last newline waits for the next read, or is the last line at end of input.
+        let whole = if n == 0 { buf.len() } else {
+            match std.bytes.rfind_byte(buf.view_of(), 10) {
+                .Some(at) => at + 1,
+                .None => 0,
+            }
+        }
+        let text = std.text.from_utf8_lossy(buf.view_range(0, whole))
+        buf.consume(whole)
+        for piece in text.split("\n") {
+            let line = piece.trim()
             if line.is_empty() { continue }
             let msg = try mcp.parse(line)
             match msg {
@@ -62,8 +67,6 @@ priv fn mcp.stdio_read(server: mcp.Server, queue: std.sync.Channel<str>) needs {
             }
         }
         if n == 0 { return }
-        buf.clear()
-        buf.push_str(rest)
     }
 }
 

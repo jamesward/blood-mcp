@@ -34,3 +34,19 @@ test "stdio carries a server-to-client request and its answer" {
         assert lines[2] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"LLM response: hello\"}]}}"
     }
 }
+
+test "stdio keeps characters that two reads split" {
+    // A read ends 4096 bytes in, so with one byte more in front, one of the two lines has it
+    // inside an "é".
+    for front in ["", "x"] {
+        let word = "${front}${"é".repeat(6000)}"
+        provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
+            std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"test_prompt_with_arguments\",\"arguments\":{\"arg1\":\"${word}\",\"arg2\":\"b\"}}}\n")
+            mcp.serve_stdio(mcp.conformance.server(), 1)
+            let lines = stdout_lines()
+            assert lines.len() == 1
+            assert lines[0].contains(word)
+            assert !lines[0].contains("\u{FFFD}")
+        }
+    }
+}
