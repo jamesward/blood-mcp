@@ -10,7 +10,8 @@ priv struct Exchanged {
 }
 
 /// Sends `request` (a whole HTTP/1.1 request) on a new connection and reads until it closes.
-/// An I/O failure reads as status `0` with the error as the body.
+/// An I/O failure reads as status `0` with the error as the body, and a connection closed without
+/// an answer as status `0` with no body.
 priv fn exchange(port: u16, request: str) -> Exchanged needs { std.sys.Net } {
     try {
         exchange_raw(port, request)?
@@ -26,6 +27,7 @@ priv fn exchange_raw(port: u16, request: str) -> Exchanged needs { std.sys.Net }
     let out = std.bytes.Bytes.new()
     while std.sys.Net.recv_upto(fd, mut out, 65536)? > 0 {}
     let text = std.text.from_utf8_lossy(out.view_of())
+    if text.is_empty() { return Exchanged { status: 0, head: "", body: "" } }
     let split = (try text.find("\r\n\r\n")).ok() ?? text.len()
     let head = text[0..split].clone()
     let raw = if split + 4 <= text.len() { text[split + 4..text.len()].clone() } else { "" }
@@ -489,6 +491,45 @@ test "http: a program route on MCP's POST ends serving at once" {
     }
 }
 
+test "http: try_serve_http_with says that routes conflict" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, ClashRoutes } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let ended = try mcp.try_serve_http_with(mcp.conformance.server(), mcp.HttpConfig { reactors: 2 }, .None, listener)
+        assert ended is .Err(.Routes(.Duplicate { method: .Post, path: "/mcp", .. }))
+    }
+}
+
+test "http: try_serve_http_with says that the listener failed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, mcp.Routes.None } {
+        // Closed already.
+        let closed = std.os.from_raw(-1)
+        let ended = try mcp.try_serve_http_with(mcp.conformance.server(), mcp.HttpConfig {}, .None, closed)
+        let _ = std.os.into_raw(move closed)
+        assert ended is .Err(.Listener(_))
+    }
+}
+
+test "http: try_serve_http_with returns without a failure when its scope is cancelled" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, mcp.Routes.None } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let failed = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move failed)
+        let init = scope {
+            let server = fork {
+                let ended = try mcp.try_serve_http_with(mcp.conformance.server(), mcp.HttpConfig {}, .None, listener)
+                if ended is .Err(_) { std.sync.Shared.with_mutex(failed) { mut f => f = true } }
+            }
+            defer std.tasks.Task.cancel(move server)
+            post(port, ACCEPT_BOTH, INIT)
+        }
+        assert init.status == 200
+        assert !std.sync.Shared.with_mutex(failed) { mut f => f }
+    }
+}
+
 /// A server per `/{owner}/{repo}`, named by its path; `/gone/*` is refused.
 priv layer TestServers: mcp.Servers {
     fn server(base: mcp.Server, req: mcp.ServerRequest) -> mcp.Server fails { mcp.Refusal } {
@@ -552,4 +593,75 @@ test "http: a path pattern fits as pkg/http routes it" {
     assert !mcp.path_matches("/{a}/{b}/*c", "/x/y")
     assert mcp.path_matches("/v{n}.json", "/v2.json")
     assert !mcp.path_matches("/v{n}.json", "/v.json")
+}
+
+/// A result larger than pkg/http takes from a stream at once, of characters longer than a byte.
+priv const BIG_PARTS: u64 = 300_000
+
+priv fn big_text() -> str { "é€".repeat(BIG_PARTS) }
+
+priv layer BigTool: mcp.Tools {
+    fn list() -> Vec<mcp.Tool> { [mcp.Tool { name: "big", description: .Some("Answers with a lot of text") }] }
+    fn call(_ctx: mcp.Ctx, _name: str, _args: std.json.Value) -> mcp.CallToolResult { mcp.CallToolResult.text(big_text()) }
+}
+
+test "http: a streamed result of any size arrives whole" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, BigTool, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
+        let call = with_server { port =>
+            let s = session_of(post(port, ACCEPT_BOTH, INIT))
+            post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${s}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"big\"}}")
+        }?
+        assert call.status == 200
+        assert call.body.ends_with("\n\n")
+        assert call.body.contains("\"text\":\"${big_text()}\"")
+    }
+}
+
+test "http: a JSON answer may be larger than max_body" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let init = scope {
+            let server = fork { mcp.serve_http(mcp.Server { instructions: big_text(), ..mcp.conformance.server() }, mcp.HttpConfig { workers: 1, max_body: 4_096 }, listener) }
+            defer std.tasks.Task.cancel(move server)
+            post(port, ACCEPT_BOTH, INIT)
+        }
+        assert init.status == 200
+        assert init.body.contains(big_text())
+    }
+}
+
+/// Everything waiting on `stream`, checking that no piece is larger than `mcp.MAX_OUT` and that
+/// only the last one ends the response.
+priv fn drain_out(stream: u64) -> str needs { mcp.Sessions } {
+    let out = ""
+    loop {
+        let o = mcp.Sessions.take_out(stream)
+        if o.text.len() > mcp.MAX_OUT { return "a piece of ${o.text.len()} bytes" }
+        out.push(o.text)
+        if o.end || o.text.is_empty() { break out }
+    }
+}
+
+test "sessions: take_out answers in pieces, and a resumed stream starts over" {
+    provide { std.sys.Host, mcp.Sessions.Memory } {
+        let stream = mcp.Sessions.open_stream("s", .Sse)
+        let _ = mcp.Sessions.send_raw(stream, big_text())
+        // More may be sent before all of it is taken.
+        let first = mcp.Sessions.take_out(stream)
+        let _ = mcp.Sessions.send_raw(stream, "more")
+        mcp.Sessions.end_out(stream)
+        assert !first.end
+        assert "${first.text}${drain_out(stream)}" == "${big_text()}more"
+        assert mcp.Sessions.take_out(stream).end
+
+        // The client goes away with part of an event taken: it gets the whole event again.
+        let lost = mcp.Sessions.open_stream("s", .Sse)
+        mcp.Sessions.emit(lost, big_text())
+        let _ = mcp.Sessions.take_out(lost)
+        mcp.Sessions.left(lost)
+        assert mcp.Sessions.resume(lost, 0)
+        assert drain_out(lost).contains(big_text())
+    }
 }

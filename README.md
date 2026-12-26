@@ -183,7 +183,7 @@ On 2026-07-28:
 | `request_ms` | `10000` | The longest pause between a request's bytes once it has begun to arrive. The whole request must arrive within `idle_ms`. |
 | `reactors` | `1` | Threads that hold connections and write responses, each with its share of `workers` and `max_connections`. |
 | `max_connections` | `4096` | Connections open at once, idle ones included. Past it, new connections wait in the listen backlog. |
-| `max_body` | 4 MiB | The largest request body. |
+| `max_body` | 4 MiB | The largest request body. Answers have no limit. |
 | `retry_ms` | `500` | The `retry` a stream asks clients to wait before reconnecting. |
 | `more_paths` | `[]` | More endpoint paths or patterns (see [Many endpoints](#many-endpoints-from-one-process)). |
 | `on_tie` | `.Mcp` | Who answers a `GET` of `path` that the site has a route for too, when its `Accept` ranks `text/event-stream` as high as anything else (see [Mounting](#mounting-in-a-sites-own-routes)). |
@@ -236,6 +236,16 @@ provide { SiteRoutes } {
   `text/html,*/*;q=0.8` gets the page, and an MCP client's `text/event-stream` gets the stream.
   A `DELETE` is MCP's when it has an `Mcp-Session-Id`. A shared route keeps the site's body plan.
 - A site route on MCP's `POST` is a `RouteConflict`, and `serve_http_with` returns at once.
+  `mcp.try_serve_http_with` fails with an `mcp.ServeError` that says why serving ended by itself:
+  the routes conflict, the listener failed, or `workers` is more than pkg/http allows.
+
+  ```blood
+  try {
+      mcp.try_serve_http_with(server, config, .None, listener)?
+  } catch {
+      e => std.sys.Stdio.eprintln("can't serve: ${std.text.show(e)}"),
+  }
+  ```
 - The site's `check_head` sees every request, MCP's included, so an `Exchange` wrapper
   (`layer Log: http.Exchange needs { http.Exchange } { ... .. }`) can log or refuse them.
 - MCP's `GET` and `DELETE` are answered on the reactor thread (on a worker with `auth`, since

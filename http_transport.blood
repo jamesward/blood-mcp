@@ -68,13 +68,34 @@ pub fn mcp.serve_http(server: mcp.Server, config: mcp.HttpConfig, listener: std.
 /// too: MCP answers a `GET` whose `Accept` lists `text/event-stream` above all else it lists
 /// (`config.on_tie` settles a tie), and a `DELETE` with an `Mcp-Session-Id`; the program's
 /// route answers the rest, with its own body plan. A program `POST` on `config.path` is a
-/// `RouteConflict`, and serving ends at once.
+/// `RouteConflict`, and serving ends at once (`mcp.try_serve_http_with` fails with it).
 ///
 /// The program's `check_head` sees every request, MCP's included: for logging, or to refuse
 /// one. Its `BodyPlan.Worker` routes run on the `http.WorkerHandler` it provides
 /// (`http.WorkerHandler.None` when it has none).
 pub fn mcp.serve_http_with(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     mcp.serve_listener(server, config, auth, listener)
+}
+
+/// `serve_http_with`, failing with why serving ended when it wasn't its scope's being cancelled.
+/// `serve_http`, `serve_http_auth` and `serve_http_with` return then, without saying so. With
+/// several reactors, it waits for each to end, and fails with the first failure.
+///
+/// Provide `mcp.Routes.None` for a program without routes of its own, and
+/// `mcp.TokenVerifier.None` without `auth`.
+pub fn mcp.try_serve_http_with(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { mcp.ServeError } {
+    mcp.try_serve_listener(server, config, auth, listener)?
+}
+
+/// Why serving ended by itself.
+@derive(std.Show)
+pub enum mcp.ServeError {
+    /// The program's routes conflict with MCP's, or with each other.
+    Routes(http.RouteConflict)
+    /// The listener failed: it's closed or isn't a socket, say.
+    Listener(std.sys.IoError)
+    /// A reactor's share of `HttpConfig.workers` is more than pkg/http allows a pool.
+    Workers(http.WorkerLimitExceeded)
 }
 
 /// `serve_http` for a server that checks tokens: every request needs a bearer token the
@@ -159,6 +180,8 @@ pub linear struct mcp.Reactor {
     priv table: std.sync.Shared<std.sync.Mutex<ConnTable>>
     priv shard: u64
     priv shards: u64
+    /// The first reactor's failure.
+    priv failure: std.sync.Shared<std.sync.Mutex<Option<mcp.ServeError>>>
 }
 
 // Serving, over pkg/http's reactor: one thread holds every connection and writes every
@@ -228,6 +251,11 @@ priv fn mcp.reactor_count(config: mcp.HttpConfig) -> u64 needs { std.tasks.Tasks
 }
 
 priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    // A failure ends serving, as `serve_http` documents.
+    let _ended: Option<()> = (try mcp.try_serve_listener(server, config, auth, listener)).ok()
+}
+
+priv fn mcp.try_serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { mcp.ServeError } {
     let webhook_workers = mcp.Webhooks.workers()
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
@@ -235,6 +263,8 @@ priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Opt
     defer std.sync.Shared.release_mutex(move table)
     let pushes = std.sync.Shared.new_mutex<PushTable>(PushTable {})
     defer std.sync.Shared.release_mutex(move pushes)
+    let failure = std.sync.Shared.new_mutex<Option<mcp.ServeError>>(.None)
+    defer std.sync.Shared.release_mutex(move failure)
     let reactors = mcp.reactor_count(config)
     scope {
         let runners = fork { mcp.stream_runners(jobs, pushes, config.workers) }
@@ -243,26 +273,34 @@ priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Opt
         // Each reactor waits on the one listener, and the kernel hands a new connection to one
         // of them.
         let raw = listener.borrow().raw_fd()
-        let _ = std.tasks.run_workers(reactors) { shard => mcp.run_reactor(server, config, auth, raw, jobs, table, shard, reactors) }
+        let _ = std.tasks.run_workers(reactors) { shard => mcp.run_reactor(server, config, auth, raw, jobs, table, failure, shard, reactors) }
         jobs.close()
         std.tasks.Task.join_ok(move runners)
         std.tasks.Task.join_ok(move clock)
         std.tasks.Task.join_ok(move hooks)
     }
+    let failed = std.sync.Shared.with_mutex(failure) { mut f => std.mem.replace(mut f, Option<mcp.ServeError>.None) }
+    if failed is .Some(e) { fail e }
 }
 
 /// Hands reactor `shard` to the program's `mcp.Routes`.
-priv fn mcp.run_reactor(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32, jobs: std.sync.Channel<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, shard: u64, shards: u64) needs { mcp.Routes } {
-    let r = mcp.Reactor { server: server.clone(), config: config.clone(), auth: auth.clone(), listener, jobs: jobs.sink(), table: table.share(), shard, shards }
+priv fn mcp.run_reactor(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32, jobs: std.sync.Channel<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, failure: std.sync.Shared<std.sync.Mutex<Option<mcp.ServeError>>>, shard: u64, shards: u64) needs { mcp.Routes } {
+    let r = mcp.Reactor { server: server.clone(), config: config.clone(), auth: auth.clone(), listener, jobs: jobs.sink(), table: table.share(), shard, shards, failure: failure.share() }
     mcp.Routes.serve(r)
-    let mcp.Reactor { jobs, table, .. } = move r
+    let mcp.Reactor { jobs, table, failure, .. } = move r
     std.sync.Sink.release(move jobs)
     std.sync.Shared.release_mutex(move table)
+    std.sync.Shared.release_mutex(move failure)
+}
+
+/// Records why a reactor stopped, unless another did first.
+priv fn mcp.record_failure(failure: std.sync.Shared<std.sync.Mutex<Option<mcp.ServeError>>>, e: mcp.ServeError) {
+    std.sync.Shared.with_mutex(failure) { mut f => if f.is_none() { f = Option<mcp.ServeError>.Some(e.clone()) } }
 }
 
 /// Serves reactor `r` under the program's `http.Exchange` and `http.WorkerHandler`, with a worker
-/// pool of its own (pkg/http binds a pool to one reactor), until the scope is cancelled or the
-/// listener fails. For `mcp.Routes.serve`.
+/// pool of its own (pkg/http binds a pool to one reactor), until the scope is cancelled or
+/// serving fails, which `mcp.try_serve_http_with` reports. For `mcp.Routes.serve`.
 pub fn mcp.serve_reactor(r: mcp.Reactor) needs { mcp.Features, mcp.TokenVerifier, http.Exchange, http.WorkerHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     provide { mcp.Servers.One } { mcp.serve_reactor_for(r) }
 }
@@ -276,6 +314,7 @@ pub fn mcp.serve_reactor_for(r: mcp.Reactor) needs { mcp.Features, mcp.Servers, 
     let table = r.table
     let shard = r.shard
     let shards = r.shards
+    let failure = r.failure
     let total = mcp.pool_workers(config)
     // The first shards take what doesn't divide evenly.
     let workers = total / shards + (if shard < total % shards { 1 } else { 0 })
@@ -283,10 +322,15 @@ pub fn mcp.serve_reactor_for(r: mcp.Reactor) needs { mcp.Features, mcp.Servers, 
     let made = try http.WorkerPool.new(http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: max_conns },
         workers,
-        max_response_bytes: config.max_body * 4 + 1_048_576,
+        max_response_bytes: MAX_RESPONSE,
     })
-    // Without a pool (no threads to be had), this reactor can't serve.
-    let .Ok(pool) = move made else { return }
+    let pool = match move made {
+        .Ok(p) => move p,
+        .Err(e) => {
+            mcp.record_failure(failure, mcp.ServeError.Workers(e))
+            return
+        },
+    }
     defer pool.release()
     let options = http.ServeOptions {
         addr: 0u32,
@@ -299,10 +343,13 @@ pub fn mcp.serve_reactor_for(r: mcp.Reactor) needs { mcp.Features, mcp.Servers, 
     scope {
         let pool_task = fork { provide { McpWorker(server, config, auth, jobs, table, shard), http.SseHub.None } { pool.run() } }
         provide { McpExchange(server, config, auth, jobs, table, shard), CancelTicker, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
-            // The routes don't conflict, and a listener that fails ends serving, as `serve_http`
-            // documents.
             let listener = std.os.from_raw(r.listener)
-            let _ended: Option<()> = try http.serve_exchange_on(listener, options)
+            try {
+                http.serve_exchange_on(listener, options)?
+            } catch {
+                std.sys.IoError { kind, path } => mcp.record_failure(failure, mcp.ServeError.Listener(std.sys.IoError { kind, path })),
+                e => mcp.record_failure(failure, mcp.ServeError.Routes(e)),
+            }
             let _ = std.os.into_raw(move listener)
         }
         pool.close()
@@ -322,6 +369,10 @@ priv layer CancelTicker: http.Ticker {
         if std.tasks.scope_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue }
     }
 }
+
+/// The largest JSON answer: in effect any. pkg/http closes a connection whose answer is larger
+/// without sending a byte, and by then the answer is in memory, so a limit saves nothing.
+priv const MAX_RESPONSE: u64 = 1_099_511_627_776
 
 /// The most tasks one `std.tasks.run_workers` call runs at once.
 priv const RUN_GROUP: u64 = 64

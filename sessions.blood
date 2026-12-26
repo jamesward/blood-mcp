@@ -21,8 +21,12 @@ pub enum mcp.Sink {
     Stdout
 }
 
-/// What the transport sends next on a stream: the text waiting, and whether the response ends
-/// once it's sent.
+/// The most bytes `mcp.Sessions.take_out` answers with. pkg/http closes a stream that gives it
+/// more than 262,144 bytes at once.
+pub const mcp.MAX_OUT: u64 = 65_536
+
+/// What the transport sends next on a stream: text that was waiting, and whether the response
+/// ends once it's sent.
 pub struct mcp.StreamOut {
     pub text: str = ""
     pub end: bool = false
@@ -58,6 +62,8 @@ priv struct StreamState {
     replied: bool = false
     /// Text for the transport to send, and whether the response ends after it.
     out: str = ""
+    /// How much of `out` the transport has taken.
+    taken: u64 = 0
     end: bool = false
     /// The client went away.
     gone: bool = false
@@ -208,8 +214,9 @@ pub shareable service mcp.Sessions {
     /// Whether the client closed the connection a 2026-07-28 HTTP request's answer goes to,
     /// which cancels the request.
     fn peer_gone(stream: u64) -> bool;
-    /// Takes the text waiting to be sent on `stream` (and a keep-alive comment when it's
-    /// been quiet), and whether the response ends after it.
+    /// Takes the next text to send on `stream`, at most `mcp.MAX_OUT` bytes of what's waiting (or
+    /// a keep-alive comment when it's been quiet), and whether the response ends after it. The
+    /// transport asks again for the rest.
     fn take_out(stream: u64) -> mcp.StreamOut;
     /// Appends `text` to what's sent on `stream`, as is. Answers `false` when the client has
     /// gone or the stream doesn't exist.
@@ -541,14 +548,31 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
         let now = std.sys.Clock.now()
         std.sync.Shared.with_mutex(state) { mut s =>
             let .Some(st) = s.streams.remove(stream) else { return mcp.StreamOut { end: true, known: false } }
-            let text = std.mem.replace(mut st.out, "")
+            let left = st.out.len() - st.taken
+            let text = if left <= mcp.MAX_OUT {
+                let rest = if st.taken == 0 { std.mem.replace(mut st.out, "") } else { st.out[st.taken..st.out.len()].clone() }
+                st.out = ""
+                st.taken = 0
+                rest
+            } else {
+                let stop = st.out.floor_char_boundary(st.taken + mcp.MAX_OUT)
+                let piece = st.out[st.taken..stop].clone()
+                st.taken = stop
+                // Lets go of what's taken once it's most of `out`, so a stream that's never
+                // drained doesn't keep it all.
+                if st.taken > st.out.len() / 2 {
+                    st.out = st.out[st.taken..st.out.len()].clone()
+                    st.taken = 0
+                }
+                piece
+            }
             if !text.is_empty() {
                 st.sent_ns = now
             } else if st.ping_ns > 0 && !st.end && now - st.sent_ns >= st.ping_ns {
                 text = st.ping.clone()
                 st.sent_ns = now
             }
-            let end = st.end
+            let end = st.end && st.out.is_empty()
             s.streams.insert(stream, st)
             mcp.StreamOut { text, end }
         }
@@ -575,6 +599,7 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
             if s.streams.remove(stream) is .Some(st) {
                 st.gone = true
                 st.out = ""
+                st.taken = 0
                 if st.sink is .Sse | .Events | .Reply { st.sink = .Detached }
                 s.streams.insert(stream, st)
             }
@@ -586,6 +611,7 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
             let out = ""
             for i in after..st.events.len() { out.push(mcp.sse_event(mcp.event_id(stream, i + 1), st.events[i])) }
             st.out = out
+            st.taken = 0
             st.gone = false
             st.end = st.done
             st.sink = if st.done { .Detached } else { .Sse }

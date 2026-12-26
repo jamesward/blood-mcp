@@ -461,3 +461,38 @@ test "readme: a server for each path" {
         assert (try mcp.Servers.server(base, mcp.ServerRequest { path: "/teams/x", query: "", headers: [] })).is_err()
     }
 }
+
+/// A site that wants MCP's `POST` for itself.
+@derive(http.Api)
+pub service readme.Clash {
+    @http.post(path: "/mcp")
+    fn submit() -> str
+}
+
+priv layer ClashLive: readme.Clash {
+    fn submit() -> str { "mine" }
+}
+
+priv layer ReadmeClashRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn serve(r: mcp.Reactor) {
+        provide { ClashLive, readme.Clash.Http.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+    }
+}
+
+test "readme: try_serve_http_with says why serving ended" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.None, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None, ReadmeClashRoutes } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let server = greeter()
+        let config = mcp.HttpConfig {}
+        try {
+            mcp.try_serve_http_with(server, config, .None, listener)?
+        } catch {
+            e => std.sys.Stdio.eprintln("can't serve: ${std.text.show(e)}"),
+        }
+        let said = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+        assert said.starts_with("can't serve: ")
+        assert said.contains("Duplicate")
+        assert said.contains("/mcp")
+    }
+}
