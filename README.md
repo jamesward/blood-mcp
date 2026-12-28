@@ -208,7 +208,7 @@ On 2026-07-28:
 
 | `SessionLimits` field | Default | Meaning |
 |---|---|---|
-| `max_sessions` | `1000` | Sessions open at once. An `initialize` past it ends the session unused longest, preferring one with no open stream and no running request. |
+| `max_sessions` | `1000` | Sessions open at once. An `initialize` past it ends the session unused longest, preferring one with no open stream and no running request. An `initialize` that fails starts no session. |
 | `idle_ms` | `1800000` | How long a session lasts with no request, no open stream and no running request. |
 | `max_session_bytes` | 64 KiB | What one session keeps from its client: its capabilities, `clientInfo.name` and `User-Agent`, the URIs it subscribed to, and the ids of requests it cancelled. An `initialize` or `resources/subscribe` that doesn't fit gets `-32602`; the oldest cancellations are forgotten. |
 | `resume_ms` | `60000` | How long a request's stream waits for a `Last-Event-ID` resume once its connection has ended. Then it's dropped, and a resume gets `404`. |

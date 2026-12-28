@@ -690,6 +690,24 @@ test "http: past max_sessions the session unused longest gets 404, and its clien
     }
 }
 
+test "http: a failed initialize gets no session id and takes no place under max_sessions" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        let config = mcpx.HttpConfig { workers: 4, sessions: mcpx.SessionLimits { max_sessions: 2, max_session_bytes: 256 } }
+        let (failed, kept) = with_config(config) { port =>
+            let first = session_of(post(port, ACCEPT_BOTH, INIT))
+            let big = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"x\":\"${"a".repeat(1_000)}\"},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+            let failed = post(port, ACCEPT_BOTH, big)
+            // Two sessions now, `first` and this one, if the failed one held no place.
+            let _ = post(port, ACCEPT_BOTH, INIT)
+            let kept = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${first}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+            (failed, kept)
+        }?
+        assert failed.body.contains("\"error\"")
+        assert session_of(failed).is_empty()
+        assert kept.status == 200
+    }
+}
+
 /// The id of a stream's first SSE event.
 priv fn first_event_id(body: str) -> str {
     for line in body.lines() {

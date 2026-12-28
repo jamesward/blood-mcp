@@ -911,6 +911,11 @@ priv fn mcpx.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.S
         if !principal.is_empty() { mcpx.Sessions.set_principal(session, 0, principal) }
         let _ = mcpx.Sessions.set_agent(session, "", mcpx.header_of(req, "user-agent") ?? "")
         let reply = mcpx.handle(server, session, 0, msg)
+        // A failed initialize starts no session: it would hold a place under `max_sessions`.
+        if mcpx.is_error_reply(reply) {
+            let _ = mcpx.Sessions.close(session)
+            return mcpx.respond_with(200, "application/json", reply, "")
+        }
         return mcpx.respond_with(200, "application/json", reply, "Mcp-Session-Id: ${session}\r\n")
     }
     if req.session.is_empty() {
@@ -934,6 +939,12 @@ priv fn mcpx.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.S
     mcpx.track(table, w.conn, stream, .Legacy)
     let _ = jobs.send(Job.Legacy { server: server.clone(), session: req.session.clone(), stream, msg: msg.clone() })
     mcpx.respond_stream(stream)
+}
+
+/// Whether `reply`, a JSON-RPC response, is an error.
+priv fn mcpx.is_error_reply(reply: str) -> bool {
+    let v = std.json.Value.parse(reply) ?? return false
+    v.get_view("error").is_some()
 }
 
 /// Whether a request's handler may send the client messages before its response.
