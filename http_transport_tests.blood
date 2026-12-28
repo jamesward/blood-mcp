@@ -126,13 +126,15 @@ test "http: requests outside a session are refused" {
 
 test "http: Origin and Host from elsewhere are forbidden (DNS rebinding)" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
-        let (origin, host, local_origin) = with_server { port =>
+        let (origin, null_origin, host, local_origin) = with_server { port =>
             let origin = post(port, "${ACCEPT_BOTH}Origin: http://evil.example.com\r\n", INIT)
+            let null_origin = post(port, "${ACCEPT_BOTH}Origin: null\r\n", INIT)
             let host = exchange(port, "POST /mcp HTTP/1.1\r\nHost: evil.example.com\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}")
             let local_origin = post(port, "${ACCEPT_BOTH}Origin: http://localhost:${port}\r\n", INIT)
-            (origin, host, local_origin)
+            (origin, null_origin, host, local_origin)
         }?
         assert origin.status == 403
+        assert null_origin.status == 403
         assert host.status == 403
         assert local_origin.status == 200
     }

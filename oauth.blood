@@ -438,18 +438,19 @@ pub fn mcpx.challenge_param(header: str, name: str) -> str {
 
 priv fn mcpx.scope_list(text: str) -> Vec<str> { text.split(" ").filter { s => !s.is_empty() } }
 
-/// The query parameters of `url`, percent-decoded.
+/// The query parameters of `url`, percent-decoded. A parameter with a malformed escape is left out.
 priv fn mcpx.query_params(url: str) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     let q = (try url.find("?")).ok() ?? return out
     let end = (try url.find("#")).ok() ?? url.len()
-    if q + 1 >= end { return out }
     let query = url[q + 1..end].clone()
-    for pair in query.split("&") {
-        if pair.is_empty() { continue }
-        let eq = (try pair.find("=")).ok() ?? pair.len()
-        let value = if eq < pair.len() { mcpx.form_decode(pair[eq + 1..pair.len()]) } else { "" }
-        out.insert(mcpx.form_decode(pair[0..eq]), value)
+    let at: u64 = 0
+    loop {
+        let p = std.url.next_param(query, mut at) catch {
+            NotFound => break,
+            std.Malformed { .. } => continue,
+        }
+        out.insert(p.key.clone(), p.value.clone())
     }
     out
 }
@@ -461,12 +462,6 @@ pub fn mcpx.form_encode(s: str) -> str {
     out
 }
 
-/// `s` from a query: `+` is a space, and a malformed escape stays as it is.
-priv fn mcpx.form_decode(s: str) -> str {
-    let out = ""
-    std.enc.push_percent_decode_form_lossy(mut out, s)
-    out
-}
 
 priv fn mcpx.random_url_safe(n: u64) -> str needs { std.sys.Random } {
     let bytes = std.sys.Random.bytes(n) ?? []

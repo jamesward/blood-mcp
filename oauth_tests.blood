@@ -1,0 +1,22 @@
+namespace mcpx
+
+test "oauth: an authorization response's query parameters are decoded, without the fragment" {
+    let params = query_params("http://localhost:3000/callback?code=a%2Bb&state=x+y&iss=https%3A%2F%2Fas.example#code=other")
+    assert params.get_cloned("code") == .Some("a+b")
+    assert params.get_cloned("state") == .Some("x y")
+    assert params.get_cloned("iss") == .Some("https://as.example")
+    assert params.len() == 3
+}
+
+test "oauth: a query parameter with a malformed escape is left out, and the others kept" {
+    let params = query_params("http://localhost/cb?error_description=%zz&state=s1&code=%C3%28&iss=i")
+    assert params.get_cloned("error_description") == .None
+    assert params.get_cloned("code") == .None
+    assert params.get_cloned("state") == .Some("s1")
+    assert params.get_cloned("iss") == .Some("i")
+}
+
+test "oauth: a URL without a query has no parameters" {
+    assert query_params("http://localhost/cb").len() == 0
+    assert query_params("http://localhost/cb?").len() == 0
+}

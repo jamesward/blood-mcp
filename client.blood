@@ -536,7 +536,7 @@ pub fn mcpx.invalid_headers(schema: std.json.Value, found: Vec<(Vec<str>, str)>)
     for (path, name) in found {
         if name.is_empty() { return .Some("an x-mcp-header is empty") }
         for i in 0..name.len() {
-            if !mcpx.is_tchar(name.byte(i)) { return .Some("x-mcp-header '${name}' is not an HTTP token") }
+            if !http.is_tchar(name.byte(i)) { return .Some("x-mcp-header '${name}' is not an HTTP token") }
         }
         let lower = name.lower()
         if seen.contains(lower) { return .Some("x-mcp-header '${name}' is not unique") }
@@ -591,12 +591,6 @@ priv fn mcpx.stray_header(v: std.json.Value, reachable: bool, depth: u64) -> boo
         },
         _ => false,
     }
-}
-
-priv fn mcpx.is_tchar(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+'
-        || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
 }
 
 priv fn mcpx.warn(text: str) needs { std.sys.Stdio } {

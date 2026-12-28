@@ -160,12 +160,10 @@ test "event ids round-trip" {
     assert mcpx.parse_event_id("a-1") == .None
 }
 
-test "host and origin parsing" {
+test "host parsing" {
     assert mcpx.host_of_authority("localhost:3000") == "localhost"
     assert mcpx.host_of_authority("LOCALHOST") == "localhost"
     assert mcpx.host_of_authority("[::1]:80") == "[::1]"
-    assert mcpx.host_of_origin("http://evil.example.com") == "evil.example.com"
-    assert mcpx.host_of_origin("https://127.0.0.1:8443/x") == "127.0.0.1"
 }
 
 test "messages: a result that isn't JSON is an internal error, and ids keep their type" {

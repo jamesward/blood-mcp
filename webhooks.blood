@@ -443,14 +443,6 @@ pub fn mcpx.check_callback_url(url: str, allow_http: bool) fails { jsonrpc.RpcEr
     }
 }
 
-/// The host of URL `url`, lowercased.
-pub fn mcpx.url_host(url: str) -> str {
-    let start = (try url.find("://")).ok() ?? return ""
-    let rest = url[start + 3..url.len()].clone()
-    let end = (try rest.find("/")).ok() ?? rest.len()
-    mcpx.host_of_authority(rest[0..end].clone()).lower()
-}
-
 /// The bytes of a Standard Webhooks secret: `whsec_` and the base64 of 24 to 64 bytes.
 pub fn mcpx.parse_webhook_secret(text: str) -> Vec<u8> fails { jsonrpc.RpcError } {
     if !text.starts_with("whsec_") { fail jsonrpc.RpcError.invalid_params("delivery.secret must be whsec_ followed by base64") }
@@ -556,7 +548,10 @@ priv fn mcpx.delivery_status(h: Hook, active: bool) -> str {
 /// Proves the endpoint at `url` wants deliveries: POSTs a `verification` envelope signed with
 /// `secret` and expects its challenge echoed. Fails `CallbackEndpointError` otherwise.
 priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: Vec<u8>) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { jsonrpc.RpcError } {
-    let host = mcpx.url_host(url)
+    let host = match try std.url.parse(url) {
+        .Ok(u) => u.host.clone(),
+        .Err(_) => "",
+    }
     let now = mcpx.wall_ms()
     let allowed = std.sync.Shared.with_mutex(state) { mut s =>
         let recent: Vec<u64> = []

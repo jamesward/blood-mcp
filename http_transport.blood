@@ -884,7 +884,11 @@ priv fn mcpx.respond(server: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>, t
     if !mcpx.host_allowed(config, mcpx.host_of_authority(req.host)) {
         return mcpx.respond_rpc_error(403, jsonrpc.RpcError.invalid_request_msg("Host not allowed"), "")
     }
-    if !req.origin.is_empty() && !mcpx.host_allowed(config, mcpx.host_of_origin(req.origin)) {
+    let origin_host = match try std.url.parse(req.origin) {
+        .Ok(u) => u.host.clone(),
+        .Err(_) => "",
+    }
+    if !req.origin.is_empty() && !mcpx.host_allowed(config, origin_host) {
         return mcpx.respond_rpc_error(403, jsonrpc.RpcError.invalid_request_msg("Origin not allowed"), "")
     }
     if !(req.method is .Post) && !req.protocol.is_empty() && !mcpx.supports_version(req.protocol) {
@@ -1040,17 +1044,6 @@ pub fn mcpx.host_of_authority(authority: str) -> str {
     authority[0..colon].lower()
 }
 
-/// The host part of an `Origin` header value: `http://localhost:3000` → `localhost`.
-pub fn mcpx.host_of_origin(origin: str) -> str {
-    let scheme_end = try origin.find("://")
-    let start = match scheme_end {
-        .Ok(at) => at + 3,
-        .Err(_) => 0,
-    }
-    let rest = origin[start..origin.len()]
-    let slash = (try rest.find("/")).ok() ?? rest.len()
-    mcpx.host_of_authority(rest[0..slash].clone())
-}
 
 /// A new session id: 128 random bits as hex.
 priv fn mcpx.new_session_id() -> str needs { std.sys.Random } {

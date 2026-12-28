@@ -508,7 +508,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
             (seq, sink)
         }
         if seq > 0 && (sink is .Sse | .Events) {
-            let frame = if sink is .Sse { mcpx.sse_event(mcpx.event_id(stream, seq), message) } else { "data: ${message}\n\n" }
+            let frame = if sink is .Sse { http.format_sse_event(.None, .Some(mcpx.event_id(stream, seq)), message, .None) } else { "data: ${message}\n\n" }
             std.sync.Shared.with_mutex(state) { mut s => let _ = mcpx.queue_out(mut s, stream, frame) }
         }
         seq
@@ -753,7 +753,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
                 return false
             }
             let out = ""
-            for i in after..st.events.len() { out.push(mcpx.sse_event(mcpx.event_id(stream, i + 1), st.events[i])) }
+            for i in after..st.events.len() { out.push(http.format_sse_event(.None, .Some(mcpx.event_id(stream, i + 1)), st.events[i], .None)) }
             st.out = out
             st.taken = 0
             st.gone = false
@@ -1060,9 +1060,6 @@ pub fn mcpx.parse_event_id(id: str) -> Option<(u64, u64)> {
     let seq = (try std.num.parse_u64(id[dash + 1..id.len()])).ok() ?? return .None
     .Some((stream, seq))
 }
-
-/// One SSE event: an `id` and a single `data` line.
-pub fn mcpx.sse_event(id: str, data: str) -> str { "id: ${id}\ndata: ${data}\n\n" }
 
 /// Writes message `seq` of `stream` to `sink`. Answers `false` when the sink is gone.
 priv fn mcpx.write_sink(sink: mcpx.Sink, stream: u64, seq: u64, message: str) -> bool needs { std.sys.Stdio } {
