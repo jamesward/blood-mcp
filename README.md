@@ -446,7 +446,7 @@ let server = mcpx.Server { info: mcp.Implementation { name: "docs", version: "1.
 
 `mcpx.skill` parses the `SKILL.md` frontmatter as YAML and checks the skill: its name, its
 description, that the URI's last segment is the name, and the per-skill limits (512 files,
-16 MiB). It fails `mcpx.SkillError` otherwise. `mcpx.load_skills("skills", "skill://")` loads
+16 MiB). Frontmatter is at most 64 KiB, and at most 256 KiB once its YAML aliases are expanded. It fails `mcpx.SkillError` otherwise. `mcpx.load_skills("skills", "skill://")` loads
 every directory under `skills` that holds a `SKILL.md`, nested ones included.
 
 The server then declares the extension with `directoryRead: true`, lists every skill file in

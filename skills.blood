@@ -155,12 +155,25 @@ pub fn mcpx.skill_frontmatter(text: str) -> str fails { mcpx.SkillError } {
     }
     let root = doc.root_id() ?? fail mcpx.SkillError { message: "its frontmatter is empty" }
     if !(doc.kind(root) is .Map) { fail mcpx.SkillError { message: "its frontmatter must be a mapping" } }
-    mcpx.yaml_json(doc, root, 0)?
+    let left = mcpx.MAX_FRONTMATTER_JSON
+    mcpx.yaml_json(doc, root, 0, mut left)?
+}
+
+/// The most JSON a `SKILL.md`'s frontmatter may become. Each alias writes its anchor out again,
+/// so a few hundred bytes of YAML can stand for gigabytes.
+priv const mcpx.MAX_FRONTMATTER_JSON: u64 = 262_144
+
+/// Takes `n` bytes of the frontmatter's JSON from `left`.
+priv fn mcpx.spend_json(mut left: u64, n: u64) fails { mcpx.SkillError } {
+    if n > left { fail mcpx.SkillError { message: "its frontmatter is more than 256 KiB as JSON" } }
+    left -= n
 }
 
 /// A YAML node as JSON text, under the YAML 1.2 Core Schema.
-priv fn mcpx.yaml_json(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> str fails { mcpx.SkillError } {
+priv fn mcpx.yaml_json(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut left: u64) -> str fails { mcpx.SkillError } {
     if depth > 32 { fail mcpx.SkillError { message: "its frontmatter nests more than 32 levels" } }
+    // Brackets and the comma or colon after each item.
+    mcpx.spend_json(mut left, 2)?
     match doc.kind(id) {
         .Map => {
             let parts: Vec<str> = []
@@ -168,7 +181,9 @@ priv fn mcpx.yaml_json(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> str fails 
             let c = doc.first_child(id)
             while c is .Some(child) {
                 if key is .Some(k) {
-                    parts.push("${std.json.encode(k)}:${mcpx.yaml_json(doc, child, depth + 1)?}")
+                    let name = std.json.encode(k)
+                    mcpx.spend_json(mut left, name.len() + 1)?
+                    parts.push("${name}:${mcpx.yaml_json(doc, child, depth + 1, mut left)?}")
                     key = .None
                 } else {
                     let resolved = if doc.kind(child) is .Alias { doc.resolve(child) ?? child } else { child }
@@ -183,30 +198,37 @@ priv fn mcpx.yaml_json(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> str fails 
             let parts: Vec<str> = []
             let c = doc.first_child(id)
             while c is .Some(child) {
-                parts.push(mcpx.yaml_json(doc, child, depth + 1)?)
+                parts.push(mcpx.yaml_json(doc, child, depth + 1, mut left)?)
                 c = doc.next_child(id, child)
             }
             "[${std.text.join(parts, ",")}]"
         },
         .Alias => {
             let target = doc.resolve(id) ?? fail mcpx.SkillError { message: "its frontmatter has an unknown alias" }
-            mcpx.yaml_json(doc, target, depth + 1)?
+            mcpx.yaml_json(doc, target, depth + 1, mut left)?
         },
         .Scalar => {
-            let text = doc.as_str(id) ?? ""
-            if !(doc.scalar_style(id) is .Plain) { return std.json.encode(text) }
-            if doc.is_null(id) { return "null" }
-            if doc.as_bool(id) is .Some(b) { return if b { "true" } else { "false" } }
-            if doc.as_i64(id) is .Some(n) { return std.json.encode(n) }
-            if doc.as_u64(id) is .Some(n) { return std.json.encode(n) }
-            if doc.as_f64(id) is .Some(x) {
-                // JSON has no infinities or NaN: those stay text.
-                if x == x && x - x == 0.0 { return std.json.encode(x) }
-            }
-            std.json.encode(text)
+            let out = mcpx.scalar_json(doc, id)
+            mcpx.spend_json(mut left, out.len())?
+            out
         },
         .Doc => fail mcpx.SkillError { message: "its frontmatter holds more than one document" },
     }
+}
+
+/// A YAML scalar as JSON, under the core schema.
+priv fn mcpx.scalar_json(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let text = doc.as_str(id) ?? ""
+    if !(doc.scalar_style(id) is .Plain) { return std.json.encode(text) }
+    if doc.is_null(id) { return "null" }
+    if doc.as_bool(id) is .Some(b) { return if b { "true" } else { "false" } }
+    if doc.as_i64(id) is .Some(n) { return std.json.encode(n) }
+    if doc.as_u64(id) is .Some(n) { return std.json.encode(n) }
+    if doc.as_f64(id) is .Some(x) {
+        // JSON has no infinities or NaN: those stay text.
+        if x == x && x - x == 0.0 { return std.json.encode(x) }
+    }
+    std.json.encode(text)
 }
 
 /// The `mimeType` a skill file is served with.

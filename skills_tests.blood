@@ -26,6 +26,28 @@ test "skills: frontmatter becomes JSON under the YAML core schema" {
     assert (try mcpx.skill_frontmatter("---\n- a\n- b\n---\n")).is_err()
 }
 
+test "skills: frontmatter aliases expand, up to a limit" {
+    assert mcpx.skill_frontmatter("---\nname: a\ndescription: d\ntags: &t [x, y]\nalso: *t\n---\n")? == "{\"name\":\"a\",\"description\":\"d\",\"tags\":[\"x\",\"y\"],\"also\":[\"x\",\"y\"]}"
+    // Each level is ten of the one before: 10^8 copies of `a`, from under 600 bytes, and
+    // within the 32 levels of nesting allowed.
+    let bomb = "---\nname: a\ndescription: d\nl0: &l0 [a, a, a, a, a, a, a, a, a, a]\n"
+    for i in 1..8 {
+        let p = "*l${i - 1}"
+        bomb.push("l${i}: &l${i} [$p, $p, $p, $p, $p, $p, $p, $p, $p, $p]\n")
+    }
+    bomb.push("---\n")
+    let r = try mcpx.skill_frontmatter(bomb)
+    assert r.err() is .Some(e) && e.message == "its frontmatter is more than 256 KiB as JSON"
+    // Empty collections cost too.
+    let empty = "---\nname: a\ndescription: d\nl0: &l0 []\n"
+    for i in 1..8 {
+        let p = "*l${i - 1}"
+        empty.push("l${i}: &l${i} [$p, $p, $p, $p, $p, $p, $p, $p, $p, $p]\n")
+    }
+    empty.push("---\n")
+    assert (try mcpx.skill_frontmatter(empty)).is_err()
+}
+
 test "skills: the entry lists every file with its SHA-256 digest and size" {
     let s = pdf_skill()?
     let entry = std.json.Value.parse(mcpx.skill_entry(s))?
