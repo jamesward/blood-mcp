@@ -150,7 +150,7 @@ test "modern: a listen stream is acknowledged first and gets only what it asked 
 
 test "legacy: a cancelled request gets no response" {
     provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
-        mcpx.Sessions.open("s")
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
         let _ = mcpx.handle(mcpx.conformance.server(), "s", 0, mcpx.parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":11}}")?)
         let reply = mcpx.handle(mcpx.conformance.server(), "s", 0, mcpx.parse("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"test_simple_text\"}}")?)
         assert reply == ""

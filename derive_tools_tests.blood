@@ -142,7 +142,7 @@ test "derive: a tool's ToolError becomes an error result through the server" {
 
 test "derive: a Ctx parameter receives the request's context" {
     provide { std.sys.Host, mcpx.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools } {
-        mcpx.Sessions.open("s")
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
         let stream = mcpx.Sessions.open_stream("s", .Detached)
         let r = mcpx.Tools.call(mcpx.Ctx { session: "s", stream }, "chatty", std.json.Value.parse("{\"text\":\"hi\"}")?)?
         assert std.json.encode(r) == "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"

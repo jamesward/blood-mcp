@@ -9,7 +9,7 @@ pub const mcpx.STDIO_SESSION: str = "stdio"
 /// Serves MCP on standard input and output until standard input ends, running up to `workers`
 /// requests at once. Nothing else may write to standard output; log to standard error.
 pub fn mcpx.serve_stdio(server: mcpx.Server, workers: u64) needs { mcpx.Features, std.sys.Stdio, std.tasks.Tasks } {
-    mcpx.Sessions.open(mcpx.STDIO_SESSION)
+    mcpx.Sessions.open(mcpx.STDIO_SESSION, mcpx.STDIO_LIMITS)
     let queue = std.sync.Channel.new<str>(0)
     scope {
         let pool = fork {

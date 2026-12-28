@@ -31,6 +31,9 @@ pub struct mcpx.HttpConfig {
     pub max_connections: u64 = 4_096
     /// The largest request body accepted.
     pub max_body: u64 = 4_194_304
+    /// How many 2025-11-25 sessions there may be, what each may hold, and how long they and
+    /// their streams last.
+    pub sessions: mcpx.SessionLimits = mcpx.SessionLimits {}
     /// The `retry` (ms) the server asks a client to wait before reconnecting to a stream.
     pub retry_ms: u64 = 500
     /// Who answers a `GET` of `path` that the program has a route for too, when its `Accept`
@@ -269,6 +272,7 @@ priv fn mcpx.try_serve_listener(server: mcpx.Server, config: mcpx.HttpConfig, au
     scope {
         let runners = fork { mcpx.stream_runners(jobs, pushes, config.workers) }
         let clock = fork { mcpx.push_clock(jobs, pushes) }
+        let sweeper = fork { mcpx.session_sweeper(jobs) }
         let hooks = fork { mcpx.webhook_workers(webhook_workers) }
         // Each reactor waits on the one listener, and the kernel hands a new connection to one
         // of them.
@@ -277,6 +281,7 @@ priv fn mcpx.try_serve_listener(server: mcpx.Server, config: mcpx.HttpConfig, au
         jobs.close()
         std.tasks.Task.join_ok(move runners)
         std.tasks.Task.join_ok(move clock)
+        std.tasks.Task.join_ok(move sweeper)
         std.tasks.Task.join_ok(move hooks)
     }
     let failed = std.sync.Shared.with_mutex(failure) { mut f => std.mem.replace(mut f, Option<mcpx.ServeError>.None) }
@@ -511,6 +516,22 @@ priv fn mcpx.push_clock(jobs: std.sync.Channel<Job>, pushes: std.sync.Shared<std
             }
             if due { let _ = jobs.send(Job.PushStep { stream }) }
         }
+    }
+}
+
+/// How often the sessions whose time is up are ended (`mcpx.Sessions.sweep`).
+priv const SWEEP_MS: u64 = 1_000
+
+/// Every `SWEEP_MS`, ends the sessions and streams whose time is up, so they free their memory
+/// with no more requests coming. Stops when `jobs` closes or the scope is cancelled.
+priv fn mcpx.session_sweeper(jobs: std.sync.Channel<Job>) needs { mcpx.Sessions, std.sys.Clock } {
+    loop (last: u64 = std.sys.Clock.now()) {
+        if std.tasks.scope_cancelled() || jobs.is_closed() { return }
+        std.sys.Clock.sleep(std.time.millis(PUSH_TICK_MS))
+        let now = std.sys.Clock.now()
+        if now - last < SWEEP_MS * 1_000_000 { continue(last) }
+        mcpx.Sessions.sweep()
+        continue(now)
     }
 }
 
@@ -886,16 +907,16 @@ priv fn mcpx.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.S
     }
     if msg.kind is .Request && msg.method == "initialize" {
         let session = mcpx.new_session_id()
-        mcpx.Sessions.open(session)
+        mcpx.Sessions.open(session, config.sessions)
         if !principal.is_empty() { mcpx.Sessions.set_principal(session, 0, principal) }
-        mcpx.Sessions.set_agent(session, "", mcpx.header_of(req, "user-agent") ?? "")
+        let _ = mcpx.Sessions.set_agent(session, "", mcpx.header_of(req, "user-agent") ?? "")
         let reply = mcpx.handle(server, session, 0, msg)
         return mcpx.respond_with(200, "application/json", reply, "Mcp-Session-Id: ${session}\r\n")
     }
     if req.session.is_empty() {
         return mcpx.respond_rpc_error(400, jsonrpc.RpcError.invalid_request_msg("MCP-Session-Id required"), "")
     }
-    if !mcpx.Sessions.exists(req.session) {
+    if !mcpx.Sessions.touch(req.session) {
         return mcpx.respond_rpc_error(404, jsonrpc.RpcError.invalid_request_msg("unknown session"), "")
     }
     if !(msg.kind is .Request) {
@@ -927,7 +948,7 @@ priv fn mcpx.respond_get(w: Wiring, table: std.sync.Shared<std.sync.Mutex<ConnTa
     if req.session.is_empty() {
         return mcpx.respond_plain(400, "MCP-Session-Id required", "")
     }
-    if !mcpx.Sessions.exists(req.session) {
+    if !mcpx.Sessions.touch(req.session) {
         return mcpx.respond_plain(404, "unknown session", "")
     }
     if !req.last_event_id.is_empty() {
@@ -935,7 +956,8 @@ priv fn mcpx.respond_get(w: Wiring, table: std.sync.Shared<std.sync.Mutex<ConnTa
         let .Some((stream, seq)) = mcpx.parse_event_id(req.last_event_id) else {
             return mcpx.respond_plain(400, "malformed Last-Event-ID", "")
         }
-        if !mcpx.Sessions.backlog(stream, seq).known || mcpx.Sessions.session_of(stream) != req.session {
+        let b = mcpx.Sessions.backlog(stream, seq)
+        if !b.known || !b.resumable || mcpx.Sessions.session_of(stream) != req.session {
             return mcpx.respond_plain(404, "unknown stream", "")
         }
         let _ = mcpx.Sessions.resume(stream, seq)

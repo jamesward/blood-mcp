@@ -9,8 +9,8 @@ priv fn known_clients_server() -> mcpx.Server {
 /// Initializes 2025 session `session` as client `name` with `User-Agent` `agent` and answers
 /// `method` with `params` (JSON members text) on it.
 priv fn on_2025(server: mcpx.Server, session: str, name: str, agent: str, method: str, params: str) -> str needs { mcpx.Features } fails { jsonrpc.RpcError } {
-    mcpx.Sessions.open(session)
-    mcpx.Sessions.set_agent(session, "", agent)
+    mcpx.Sessions.open(session, mcpx.SessionLimits {})
+    let _ = mcpx.Sessions.set_agent(session, "", agent)
     let init = mcpx.handle(server, session, 0, mcpx.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"${name}\",\"version\":\"1\"}}}")?)
     if method == "initialize" { return init }
     let members = if params.ends_with(",") { params[0..params.len() - 1].clone() } else { params.clone() }

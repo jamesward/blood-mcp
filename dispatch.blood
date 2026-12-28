@@ -146,7 +146,8 @@ pub fn mcpx.answer(server: mcpx.Server, ctx: mcpx.Ctx, method: str, params: std.
         "skills/get" if !server.skills.is_empty() => mcpx.get_skill(server.skills, params)?,
         "resources/directory/read" if !server.skills.is_empty() => mcpx.read_skill_directory(server.skills, params)?,
         "resources/subscribe" => {
-            mcpx.Sessions.subscribe(ctx.session, mcpx.required_str(params, "uri")?)
+            let uri = mcpx.required_str(params, "uri")?
+            if !mcpx.Sessions.subscribe(ctx.session, uri) { fail jsonrpc.RpcError.invalid_params("the session can't hold another subscription") }
             "{}"
         },
         "resources/unsubscribe" => {
@@ -222,9 +223,9 @@ priv fn mcpx.initialize(server: mcpx.Server, ctx: mcpx.Ctx, params: std.json.Val
         .Some(c) => c.encode(),
         .None => "{}",
     }
-    mcpx.Sessions.set_client(ctx.session, version, caps)
+    if !mcpx.Sessions.set_client(ctx.session, version, caps) { fail jsonrpc.RpcError.invalid_params("the session can't hold the client's capabilities") }
     let name = ((params.get_view("clientInfo") ?? std.json.Value.Null).get_view("name") ?? std.json.Value.Null).as_str() ?? ""
-    mcpx.Sessions.set_agent(ctx.session, name, "")
+    if !mcpx.Sessions.set_agent(ctx.session, name, "") { fail jsonrpc.RpcError.invalid_params("the session can't hold the client's name") }
     let out = "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":${mcpx.capabilities_for(server, mcpx.session_events_client(ctx.session))},\"serverInfo\":${std.json.encode(server.info)}"
     if !server.instructions.is_empty() { out.push(",\"instructions\":${std.json.encode(server.instructions)}") }
     out.push("}")

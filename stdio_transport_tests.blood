@@ -21,12 +21,32 @@ test "stdio answers each line, and parse errors with a null id" {
     }
 }
 
+/// Standard input for a client that answers the server's first request once it's been sent:
+/// when the input runs out, it waits for a request on standard output, then sends `answer`.
+priv layer AnsweringStdio(answer: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock } {
+    let answered: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let waiting = std.sync.Shared.with_mutex(answered) { mut a => !a }
+        if waiting && std.sys.Stdio.CaptureControl.stdin_left() == 0 {
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            while !(std.sys.Stdio.CaptureControl.stdout_text() ?? "").contains("\"method\":\"sampling/createMessage\"") && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            std.sys.Stdio.CaptureControl.feed_text(answer)
+            std.sync.Shared.with_mutex(answered) { mut a => a = true }
+        }
+        std.sys.Stdio.read_in(mut into)?
+    }
+    ..
+}
+
 test "stdio carries a server-to-client request and its answer" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+    // The server's first request on the session gets id 1.
+    let answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"hello\"},\"model\":\"m\"}}\n"
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, AnsweringStdio(answer), std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
         std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"sampling\":{}},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n")
         std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"test_sampling\",\"arguments\":{\"prompt\":\"hi\"}}}\n")
-        // The server's first request on the session gets id 1.
-        std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"hello\"},\"model\":\"m\"}}\n")
         mcpx.serve_stdio(mcpx.conformance.server(), 2)
         let lines = stdout_lines()
         assert lines.len() == 3

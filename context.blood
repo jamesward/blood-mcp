@@ -44,6 +44,8 @@ pub fn mcpx.client_has(ctx: mcpx.Ctx, name: str) -> bool needs { mcpx.Sessions }
 /// for its result. Fails with the client's error, or `INTERNAL_ERROR` on a timeout.
 pub fn mcpx.request(ctx: mcpx.Ctx, method: str, params: str, timeout_ms: u64) -> std.json.Value needs { mcpx.Sessions, std.sys.Clock } fails { jsonrpc.RpcError } {
     let n = mcpx.Sessions.next_request_id(ctx.session)
+    // A response that comes too late, or never, isn't kept.
+    defer mcpx.Sessions.forget_response(ctx.session, "${n}")
     let message = mcpx.request_message(n, method, params)?
     if mcpx.Sessions.emit(ctx.stream, message) == 0 {
         fail jsonrpc.RpcError.internal_error("the request's stream is gone")

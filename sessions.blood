@@ -40,7 +40,32 @@ pub struct mcpx.Answer {
     pub body: str
 }
 
+/// What a 2025-11-25 session may hold, and how long it and its streams last. `0` is no limit.
+@derive(Copy, Eq, std.Show)
+pub struct mcpx.SessionLimits {
+    /// Sessions open at once. Opening one more ends the one unused longest, preferring one with
+    /// no open stream and no running request.
+    pub max_sessions: u64 = 1_000
+    /// How long a session lasts with no request, no open stream and no running request.
+    pub idle_ms: u64 = 1_800_000
+    /// What one session keeps from its client: its capabilities, `clientInfo.name` and
+    /// `User-Agent`, the URIs it subscribed to, and the ids of requests it cancelled.
+    pub max_session_bytes: u64 = 65_536
+    /// How long a request's stream waits for a resume (`Last-Event-ID`) once its connection
+    /// has ended.
+    pub resume_ms: u64 = 60_000
+    /// The messages kept for resumes, in bytes, across every session's streams. A stream whose
+    /// next message doesn't fit can't be resumed.
+    pub max_backlog_bytes: u64 = 16_777_216
+}
+
+/// The limits of the stdio session: one that never expires.
+pub const mcpx.STDIO_LIMITS: mcpx.SessionLimits = mcpx.SessionLimits { idle_ms: 0 }
+
 priv struct SessionState {
+    limits: mcpx.SessionLimits
+    /// When it was opened or last had a request, in `std.sys.Clock.now` nanoseconds.
+    last_ns: u64
     log_level: mcp.LogLevel = .Debug
     client_caps: str = "{}"
     protocol: str = "2025-11-25"
@@ -52,6 +77,12 @@ priv struct SessionState {
     /// The client's `clientInfo.name` and the `User-Agent` it connected with.
     client_name: str = ""
     user_agent: str = ""
+    /// Ids (JSON text) of the server's requests to the client that wait for a response, and
+    /// the responses that came but weren't taken yet.
+    awaiting: Set<str> = Set.new()
+    responses: Map<str, str> = Map.new()
+    /// Ids (JSON text) of the client's requests it cancelled, oldest first.
+    cancelled: Vec<str> = []
 }
 
 priv struct StreamState {
@@ -76,6 +107,14 @@ priv struct StreamState {
     answer: Option<mcpx.Answer> = .None
     /// One of the two holders of a waited-for stream let it go (`let_go`).
     let_go: bool = false
+    /// The last message's sequence number.
+    seq: u64 = 0
+    /// Whether `events` holds every message, so the stream can be resumed.
+    resumable: bool = true
+    /// The bytes of `events` counted in `State.backlog_bytes`.
+    held: u64 = 0
+    /// When its connection ended (`left`, `detach`), until it's resumed.
+    idle_since: Option<u64> = .None
 }
 
 /// The notification types a `subscriptions/listen` stream opted in to.
@@ -135,8 +174,8 @@ pub fn mcpx.terminal(status: str) -> bool {
 priv struct State {
     sessions: Map<str, SessionState> = Map.new()
     streams: Map<u64, StreamState> = Map.new()
-    responses: Map<str, str> = Map.new()
-    cancelled: Set<str> = Set.new()
+    /// The bytes of messages kept for resumes on sessions' streams.
+    backlog_bytes: u64 = 0
     listeners: Map<u64, Listener> = Map.new()
     tasks: Map<str, mcpx.TaskState> = Map.new()
     stream_tasks: Map<u64, str> = Map.new()
@@ -151,31 +190,46 @@ pub struct mcpx.Backlog {
     pub done: bool
     /// Whether the stream exists at all.
     pub known: bool
+    /// Whether `events` is every message, so the stream can be resumed. A standalone stream
+    /// can't be, nor one whose messages didn't fit in `SessionLimits.max_backlog_bytes`.
+    pub resumable: bool = true
 }
 
 pub shareable service mcpx.Sessions {
-    fn open(session: str);
-    /// Ends `session` and its streams. Answers whether it existed.
+    /// Opens `session` with `limits`. First it ends the sessions and streams whose time is up
+    /// (`sweep`), and, with `limits.max_sessions` open, the one unused longest.
+    fn open(session: str, limits: mcpx.SessionLimits);
+    /// Ends `session` and its streams, and forgets what it held. Answers whether it existed.
     fn close(session: str) -> bool;
     fn exists(session: str) -> bool;
+    /// Records a request on `session`, which keeps it from expiring. Answers whether it exists.
+    fn touch(session: str) -> bool;
+    /// Ends the sessions idle for their `idle_ms`, and drops the streams whose connection ended
+    /// `resume_ms` ago, or that can't be resumed.
+    fn sweep();
     /// Records what `initialize` said: the negotiated revision and the client's capabilities.
-    fn set_client(session: str, protocol: str, capabilities: str);
+    /// Answers `false`, recording nothing, when the session doesn't exist or the capabilities
+    /// don't fit in its `max_session_bytes`.
+    fn set_client(session: str, protocol: str, capabilities: str) -> bool;
     /// The client's capabilities, as JSON text.
     fn client_capabilities(session: str) -> str;
     /// Records who the client says it is: its `clientInfo.name` and its `User-Agent`. Empty
-    /// values leave what was recorded.
-    fn set_agent(session: str, name: str, user_agent: str);
+    /// values leave what was recorded. Answers `false`, recording nothing, when they don't fit.
+    fn set_agent(session: str, name: str, user_agent: str) -> bool;
     /// The client's `clientInfo.name` and `User-Agent`.
     fn agent(session: str) -> (str, str);
     fn set_log_level(session: str, level: mcp.LogLevel);
     fn log_level(session: str) -> mcp.LogLevel;
-    fn subscribe(session: str, uri: str);
+    /// Subscribes `session` to `uri`. Answers `false` when the URIs it subscribed to would
+    /// no longer fit in its `max_session_bytes`.
+    fn subscribe(session: str, uri: str) -> bool;
     fn unsubscribe(session: str, uri: str);
     /// Sessions subscribed to `uri`.
     fn subscribers(uri: str) -> Vec<str>;
     /// A new stream for `session`, writing to `sink`.
     fn open_stream(session: str, sink: mcpx.Sink) -> u64;
-    /// Makes `stream` the session's standalone stream (an SSE GET without `Last-Event-ID`).
+    /// Makes `stream` the session's standalone stream (an SSE GET without `Last-Event-ID`),
+    /// which can't be resumed, so keeps no messages.
     fn set_standalone(session: str, stream: u64);
     /// The session's standalone stream, or `0`.
     fn standalone(session: str) -> u64;
@@ -199,13 +253,18 @@ pub shareable service mcpx.Sessions {
     fn is_detached(stream: u64) -> bool;
     /// The session `stream` belongs to, or `""`.
     fn session_of(stream: u64) -> str;
-    /// The next id for a server-to-client request on `session`.
+    /// The next id for a server-to-client request on `session`, whose response `deliver` will
+    /// keep. `0` when the session doesn't exist.
     fn next_request_id(session: str) -> u64;
-    /// Stores the client's response to request `id` (JSON text) on `session`.
+    /// Stores the client's response to request `id` (JSON text) on `session`, when the server
+    /// sent that request and waits for it; any other is dropped.
     fn deliver(session: str, id: str, message: str);
     /// Takes the response to request `id`, if it has arrived.
     fn take_response(session: str, id: str) -> Option<str>;
-    /// Records that the client cancelled its request `id` (JSON text) on `session`.
+    /// Stops waiting for the response to request `id`, and drops it if it came.
+    fn forget_response(session: str, id: str);
+    /// Records that the client cancelled its request `id` (JSON text) on `session`. The
+    /// oldest cancellations are forgotten to keep within its `max_session_bytes`.
     fn cancel(session: str, id: str);
     /// Whether request `id` on `session` was cancelled.
     fn is_cancelled(session: str, id: str) -> bool;
@@ -280,29 +339,49 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
     let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
     let key: [u8; 32] = mcpx.random_key()
 
-    fn open(session: str) {
-        std.sync.Shared.with_mutex(state) { mut s => s.sessions.insert(session.clone(), SessionState {}) }
+    fn open(session: str, limits: mcpx.SessionLimits) {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            mcpx.sweep_state(mut s, now)
+            if limits.max_sessions > 0 {
+                while s.sessions.len() >= limits.max_sessions {
+                    let .Some(oldest) = mcpx.least_used(s) else { break }
+                    mcpx.close_session(mut s, oldest)
+                }
+            }
+            mcpx.close_session(mut s, session)
+            s.sessions.insert(session.clone(), SessionState { limits, last_ns: now })
+        }
     }
     fn close(session: str) -> bool {
-        std.sync.Shared.with_mutex(state) { mut s =>
-            let existed = s.sessions.remove(session).is_some()
-            let gone: Vec<u64> = []
-            for id in s.streams.keys_view() {
-                if s.streams.get_view(id) is .Some(st) && st.session == session { gone.push(id) }
-            }
-            for id in gone { let _ = s.streams.remove(id) }
-            existed
-        }
+        std.sync.Shared.with_mutex(state) { mut s => mcpx.close_session(mut s, session) }
     }
     fn exists(session: str) -> bool {
         std.sync.Shared.with_mutex(state) { mut s => s.sessions.contains(session) }
     }
-    fn set_client(session: str, protocol: str, capabilities: str) {
+    fn touch(session: str) -> bool {
+        let now = std.sys.Clock.now()
         std.sync.Shared.with_mutex(state) { mut s =>
-            let st = s.sessions.remove(session) ?? SessionState {}
-            st.protocol = protocol.clone()
-            st.client_caps = capabilities.clone()
+            let .Some(st) = s.sessions.remove(session) else { return false }
+            st.last_ns = now
             s.sessions.insert(session.clone(), st)
+            true
+        }
+    }
+    fn sweep() {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(state) { mut s => mcpx.sweep_state(mut s, now) }
+    }
+    fn set_client(session: str, protocol: str, capabilities: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.sessions.remove(session) else { return false }
+            let fits = mcpx.fits(st, mcpx.held(st) - st.client_caps.len() + capabilities.len())
+            if fits {
+                st.protocol = protocol.clone()
+                st.client_caps = capabilities.clone()
+            }
+            s.sessions.insert(session.clone(), st)
+            fits
         }
     }
     fn client_capabilities(session: str) -> str {
@@ -313,12 +392,18 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
             }
         }
     }
-    fn set_agent(session: str, name: str, user_agent: str) {
+    fn set_agent(session: str, name: str, user_agent: str) -> bool {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let st = s.sessions.remove(session) ?? SessionState {}
-            if !name.is_empty() { st.client_name = name.clone() }
-            if !user_agent.is_empty() { st.user_agent = user_agent.clone() }
+            let .Some(st) = s.sessions.remove(session) else { return false }
+            let new_name = if name.is_empty() { st.client_name.clone() } else { name.clone() }
+            let new_agent = if user_agent.is_empty() { st.user_agent.clone() } else { user_agent.clone() }
+            let fits = mcpx.fits(st, mcpx.held(st) - st.client_name.len() - st.user_agent.len() + new_name.len() + new_agent.len())
+            if fits {
+                st.client_name = new_name
+                st.user_agent = new_agent
+            }
             s.sessions.insert(session.clone(), st)
+            fits
         }
     }
     fn agent(session: str) -> (str, str) {
@@ -331,7 +416,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
     }
     fn set_log_level(session: str, level: mcp.LogLevel) {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let st = s.sessions.remove(session) ?? SessionState {}
+            let .Some(st) = s.sessions.remove(session) else { return }
             st.log_level = level
             s.sessions.insert(session.clone(), st)
         }
@@ -344,16 +429,18 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
             }
         }
     }
-    fn subscribe(session: str, uri: str) {
+    fn subscribe(session: str, uri: str) -> bool {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let st = s.sessions.remove(session) ?? SessionState {}
-            if !st.subscriptions.contains(uri) { st.subscriptions.push(uri.clone()) }
+            let .Some(st) = s.sessions.remove(session) else { return false }
+            let ok = st.subscriptions.contains(uri) || mcpx.fits(st, mcpx.held(st) + uri.len())
+            if ok && !st.subscriptions.contains(uri) { st.subscriptions.push(uri.clone()) }
             s.sessions.insert(session.clone(), st)
+            ok
         }
     }
     fn unsubscribe(session: str, uri: str) {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let st = s.sessions.remove(session) ?? SessionState {}
+            let .Some(st) = s.sessions.remove(session) else { return }
             st.subscriptions = st.subscriptions.filter { u => u != uri }
             s.sessions.insert(session.clone(), st)
         }
@@ -377,9 +464,10 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
     }
     fn set_standalone(session: str, stream: u64) {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let st = s.sessions.remove(session) ?? SessionState {}
+            let .Some(st) = s.sessions.remove(session) else { return }
             st.standalone = stream
             s.sessions.insert(session.clone(), st)
+            mcpx.stop_keeping(mut s, stream)
         }
     }
     fn standalone(session: str) -> u64 {
@@ -393,10 +481,28 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
     fn emit(stream: u64, message: str) -> u64 {
         let (seq, sink) = std.sync.Shared.with_mutex(state) { mut s =>
             let .Some(st) = s.streams.remove(stream) else { return (0u64, mcpx.Sink.Detached) }
-            st.events.push(message.clone())
-            let seq = st.events.len()
+            st.seq += 1
+            let seq = st.seq
             let sink = st.sink
+            // Kept for a resume, while it fits; a stream whose messages don't is not resumable.
+            let cap = match s.sessions.get_view(st.session) {
+                .Some(owner) => owner.limits.max_backlog_bytes,
+                .None => 0,
+            }
+            let counted = s.sessions.contains(st.session)
             s.streams.insert(stream, st)
+            if counted && cap > 0 && s.backlog_bytes + message.len() > cap {
+                mcpx.stop_keeping(mut s, stream)
+            } else if s.streams.remove(stream) is .Some(kept) {
+                if kept.resumable {
+                    kept.events.push(message.clone())
+                    if counted {
+                        kept.held += message.len()
+                        s.backlog_bytes += message.len()
+                    }
+                }
+                s.streams.insert(stream, kept)
+            }
             // Lines on standard output must not interleave, so they're written under the lock.
             if sink is .Stdout { let _ = mcpx.write_sink(sink, stream, seq, message) }
             (seq, sink)
@@ -446,9 +552,11 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
         }
     }
     fn detach(stream: u64) {
+        let now = std.sys.Clock.now()
         std.sync.Shared.with_mutex(state) { mut s =>
             let old = mcpx.sink_of(s, stream)
             mcpx.set_sink(mut s, stream, .Detached)
+            mcpx.set_idle(mut s, stream, .Some(now))
             // The connection ends; the stream stays for a reconnect.
             if old is .Sse | .Events { mcpx.mark_end(mut s, stream) }
         }
@@ -463,19 +571,14 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
     }
     fn backlog(stream: u64, after: u64) -> mcpx.Backlog {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let .Some(st) = s.streams.get_view(stream) else { return mcpx.Backlog { events: [], done: true, known: false } }
+            let .Some(st) = s.streams.get_view(stream) else { return mcpx.Backlog { events: [], done: true, known: false, resumable: false } }
             let events: Vec<(u64, str)> = []
             for i in after..st.events.len() { events.push((i + 1, st.events[i].clone())) }
-            mcpx.Backlog { events, done: st.done, known: true }
+            mcpx.Backlog { events, done: st.done, known: true, resumable: st.resumable }
         }
     }
     fn drop_stream(stream: u64) {
-        std.sync.Shared.with_mutex(state) { mut s =>
-            let _ = s.streams.remove(stream)
-            let _ = s.listeners.remove(stream)
-            let _ = s.stream_tasks.remove(stream)
-            let _ = s.stream_principals.remove(stream)
-        }
+        std.sync.Shared.with_mutex(state) { mut s => mcpx.forget_stream(mut s, stream) }
     }
     fn is_detached(stream: u64) -> bool {
         std.sync.Shared.with_mutex(state) { mut s => mcpx.sink_of(s, stream) is .Detached }
@@ -490,34 +593,69 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
     }
     fn next_request_id(session: str) -> u64 {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let st = s.sessions.remove(session) ?? SessionState {}
+            let .Some(st) = s.sessions.remove(session) else { return 0u64 }
             st.next_request += 1
             let id = st.next_request
+            let _ = st.awaiting.insert("${id}")
             s.sessions.insert(session.clone(), st)
             id
         }
     }
     fn deliver(session: str, id: str, message: str) {
-        std.sync.Shared.with_mutex(state) { mut s => s.responses.insert("${session}\n${id}", message.clone()) }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.sessions.remove(session) else { return }
+            if st.awaiting.remove(id) { st.responses.insert(id.clone(), message.clone()) }
+            s.sessions.insert(session.clone(), st)
+        }
     }
     fn take_response(session: str, id: str) -> Option<str> {
-        std.sync.Shared.with_mutex(state) { mut s => s.responses.remove("${session}\n${id}") }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.sessions.remove(session) else { return Option<str>.None }
+            let got = st.responses.remove(id)
+            s.sessions.insert(session.clone(), st)
+            got
+        }
+    }
+    fn forget_response(session: str, id: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.sessions.remove(session) else { return }
+            let _ = st.awaiting.remove(id)
+            let _ = st.responses.remove(id)
+            s.sessions.insert(session.clone(), st)
+        }
     }
     fn cancel(session: str, id: str) {
-        std.sync.Shared.with_mutex(state) { mut s => let _ = s.cancelled.insert("${session}\n${id}") }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.sessions.remove(session) else { return }
+            if !st.cancelled.contains(id) {
+                st.cancelled.push(id.clone())
+                // The oldest go first: their requests have most likely ended.
+                while !st.cancelled.is_empty() && !mcpx.fits(st, mcpx.held(st)) { st.cancelled = st.cancelled.slice(1, st.cancelled.len()) }
+            }
+            s.sessions.insert(session.clone(), st)
+        }
     }
     fn is_cancelled(session: str, id: str) -> bool {
-        std.sync.Shared.with_mutex(state) { mut s => s.cancelled.contains("${session}\n${id}") }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.sessions.get_view(session) {
+                .Some(st) => st.cancelled.contains(id),
+                .None => false,
+            }
+        }
     }
     fn forget_request(session: str, id: str) {
-        std.sync.Shared.with_mutex(state) { mut s => let _ = s.cancelled.remove("${session}\n${id}") }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.sessions.remove(session) else { return }
+            st.cancelled = st.cancelled.filter { c => c != id }
+            s.sessions.insert(session.clone(), st)
+        }
     }
     fn set_principal(session: str, stream: u64, principal: str) {
         std.sync.Shared.with_mutex(state) { mut s =>
             if stream > 0 {
                 s.stream_principals.insert(stream, principal.clone())
             } else {
-                let st = s.sessions.remove(session) ?? SessionState {}
+                let .Some(st) = s.sessions.remove(session) else { return }
                 st.principal = principal.clone()
                 s.sessions.insert(session.clone(), st)
             }
@@ -595,9 +733,11 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
         }
     }
     fn left(stream: u64) {
+        let now = std.sys.Clock.now()
         std.sync.Shared.with_mutex(state) { mut s =>
             if s.streams.remove(stream) is .Some(st) {
                 st.gone = true
+                st.idle_since = .Some(now)
                 st.out = ""
                 st.taken = 0
                 if st.sink is .Sse | .Events | .Reply { st.sink = .Detached }
@@ -608,11 +748,16 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
     fn resume(stream: u64, after: u64) -> bool {
         std.sync.Shared.with_mutex(state) { mut s =>
             let .Some(st) = s.streams.remove(stream) else { return false }
+            if !st.resumable {
+                s.streams.insert(stream, st)
+                return false
+            }
             let out = ""
             for i in after..st.events.len() { out.push(mcpx.sse_event(mcpx.event_id(stream, i + 1), st.events[i])) }
             st.out = out
             st.taken = 0
             st.gone = false
+            st.idle_since = .None
             st.end = st.done
             st.sink = if st.done { .Detached } else { .Sse }
             s.streams.insert(stream, st)
@@ -638,14 +783,10 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
     fn let_go(stream: u64) {
         std.sync.Shared.with_mutex(state) { mut s =>
             let .Some(st) = s.streams.remove(stream) else { return }
-            if st.let_go {
-                let _ = s.listeners.remove(stream)
-                let _ = s.stream_tasks.remove(stream)
-                let _ = s.stream_principals.remove(stream)
-                return
-            }
+            let second = st.let_go
             st.let_go = true
             s.streams.insert(stream, st)
+            if second { mcpx.forget_stream(mut s, stream) }
         }
     }
     fn state_key() -> [u8; 32] { key }
@@ -780,6 +921,119 @@ priv fn mcpx.random_key() -> [u8; 32] needs { std.sys.Random } {
     let bytes = std.sys.Random.bytes(32) ?? []
     for i in 0..std.num.min(bytes.len(), 32) { out[i] = bytes[i] }
     out
+}
+
+/// The bytes a session keeps from its client, counted against `max_session_bytes`.
+priv fn mcpx.held(st: SessionState) -> u64 {
+    let n = st.client_caps.len() + st.client_name.len() + st.user_agent.len()
+    for u in st.subscriptions { n += u.len() }
+    for c in st.cancelled { n += c.len() }
+    n
+}
+
+/// Whether `bytes` fit in the session's `max_session_bytes`.
+priv fn mcpx.fits(st: SessionState, bytes: u64) -> bool {
+    st.limits.max_session_bytes == 0 || bytes <= st.limits.max_session_bytes
+}
+
+/// Forgets `stream` and what's kept for it.
+priv fn mcpx.forget_stream(mut s: State, stream: u64) {
+    if s.streams.remove(stream) is .Some(st) { s.backlog_bytes -= st.held }
+    let _ = s.listeners.remove(stream)
+    let _ = s.stream_tasks.remove(stream)
+    let _ = s.stream_principals.remove(stream)
+}
+
+/// Ends `session`: forgets it, what it held, and its streams. Answers whether it existed.
+priv fn mcpx.close_session(mut s: State, session: str) -> bool {
+    let existed = s.sessions.remove(session).is_some()
+    let gone: Vec<u64> = []
+    for id in s.streams.keys_view() {
+        if s.streams.get_view(id) is .Some(st) && st.session == session { gone.push(id) }
+    }
+    for id in gone { mcpx.forget_stream(mut s, id) }
+    existed
+}
+
+/// Drops what `stream` keeps for a resume, which it can't have any more.
+priv fn mcpx.stop_keeping(mut s: State, stream: u64) {
+    let .Some(st) = s.streams.remove(stream) else { return }
+    s.backlog_bytes -= st.held
+    st.held = 0
+    st.events = []
+    st.resumable = false
+    s.streams.insert(stream, st)
+}
+
+priv fn mcpx.set_idle(mut s: State, stream: u64, since: Option<u64>) {
+    if s.streams.remove(stream) is .Some(st) {
+        st.idle_since = since
+        s.streams.insert(stream, st)
+    }
+}
+
+/// The sessions with a stream whose client is connected, or whose request is running.
+priv fn mcpx.busy_sessions(s: State) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for id in s.streams.keys_view() {
+        let .Some(st) = s.streams.get_view(id) else { continue }
+        if st.idle_since.is_none() && (!st.done || st.sink is .Sse | .Events | .Reply) { let _ = out.insert(st.session.clone()) }
+    }
+    out
+}
+
+/// The session to end to make room for another: the one unused longest, preferring one that
+/// isn't busy. Sessions that never expire (`idle_ms` of `0`) stay.
+priv fn mcpx.least_used(s: State) -> Option<str> {
+    let busy = mcpx.busy_sessions(s)
+    let best: Option<(str, bool, u64)> = .None
+    for id in s.sessions.keys_view() {
+        let .Some(st) = s.sessions.get_view(id) else { continue }
+        if st.limits.idle_ms == 0 { continue }
+        let is_busy = busy.contains(id)
+        let better = match best {
+            .Some((_, b, at)) => (b && !is_busy) || (b == is_busy && st.last_ns < at),
+            .None => true,
+        }
+        if better { best = .Some((id.clone(), is_busy, st.last_ns)) }
+    }
+    match best {
+        .Some((id, _, _)) => .Some(id),
+        .None => .None,
+    }
+}
+
+/// Ends the sessions idle past their `idle_ms`, and drops sessions' streams whose connection
+/// ended `resume_ms` ago, or that can't be resumed.
+priv fn mcpx.sweep_state(mut s: State, now: u64) {
+    let stale: Vec<u64> = []
+    for id in s.streams.keys_view() {
+        let .Some(st) = s.streams.get_view(id) else { continue }
+        let .Some(owner) = s.sessions.get_view(st.session) else { continue }
+        let .Some(since) = st.idle_since else { continue }
+        let window = mcpx.ms_to_ns(owner.limits.resume_ms)
+        if !st.resumable || (window > 0 && mcpx.elapsed(now, since) >= window) { stale.push(id) }
+    }
+    for id in stale { mcpx.forget_stream(mut s, id) }
+    let busy = mcpx.busy_sessions(s)
+    let idle: Vec<str> = []
+    for id in s.sessions.keys_view() {
+        let .Some(st) = s.sessions.get_view(id) else { continue }
+        let limit = mcpx.ms_to_ns(st.limits.idle_ms)
+        if limit > 0 && mcpx.elapsed(now, st.last_ns) >= limit && !busy.contains(id) { idle.push(id.clone()) }
+    }
+    for id in idle { let _ = mcpx.close_session(mut s, id) }
+}
+
+/// Nanoseconds from `since` to `now`, `0` if `since` is later (another task read the clock
+/// after this one but took the lock first).
+priv fn mcpx.elapsed(now: u64, since: u64) -> u64 {
+    if now > since { now - since } else { 0 }
+}
+
+/// `ms` in nanoseconds, at most `std.u64.MAX`.
+priv fn mcpx.ms_to_ns(ms: u64) -> u64 {
+    if ms > std.u64.MAX / 1_000_000 { std.u64.MAX } else { ms * 1_000_000 }
 }
 
 priv fn mcpx.sink_of(s: State, stream: u64) -> mcpx.Sink {

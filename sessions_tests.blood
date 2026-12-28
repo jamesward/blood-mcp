@@ -1,0 +1,223 @@
+namespace mcpx
+
+// `mcpx.Sessions.Memory` on a test clock: what sessions and streams hold, and when they end.
+
+priv fn wait_ms(ms: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.millis(ms))
+}
+
+test "sessions: past max_sessions, opening one ends the one unused longest" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        let limits = mcpx.SessionLimits { max_sessions: 2 }
+        mcpx.Sessions.open("a", limits)
+        wait_ms(10)
+        mcpx.Sessions.open("b", limits)
+        wait_ms(10)
+        assert mcpx.Sessions.touch("a")
+        mcpx.Sessions.open("c", limits)
+        assert mcpx.Sessions.exists("a")
+        assert !mcpx.Sessions.exists("b")
+        assert mcpx.Sessions.exists("c")
+        // A session whose client is connected goes after one that isn't, however recent.
+        let _ = mcpx.Sessions.open_stream("a", .Sse)
+        wait_ms(10)
+        assert mcpx.Sessions.touch("c")
+        mcpx.Sessions.open("d", limits)
+        assert mcpx.Sessions.exists("a")
+        assert !mcpx.Sessions.exists("c")
+        assert mcpx.Sessions.exists("d")
+    }
+}
+
+test "sessions: the stdio session isn't ended to make room" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        mcpx.Sessions.open(mcpx.STDIO_SESSION, mcpx.STDIO_LIMITS)
+        wait_ms(10)
+        mcpx.Sessions.open("a", mcpx.SessionLimits { max_sessions: 2 })
+        wait_ms(10)
+        mcpx.Sessions.open("b", mcpx.SessionLimits { max_sessions: 2 })
+        assert mcpx.Sessions.exists(mcpx.STDIO_SESSION)
+        assert !mcpx.Sessions.exists("a")
+        assert mcpx.Sessions.exists("b")
+    }
+}
+
+test "sessions: a session idle for idle_ms ends; a request or an open stream keeps it" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        let limits = mcpx.SessionLimits { idle_ms: 1_000 }
+        mcpx.Sessions.open("idle", limits)
+        mcpx.Sessions.open("asking", limits)
+        mcpx.Sessions.open("listening", limits)
+        mcpx.Sessions.open(mcpx.STDIO_SESSION, mcpx.STDIO_LIMITS)
+        let standalone = mcpx.Sessions.open_stream("listening", .Sse)
+        mcpx.Sessions.set_standalone("listening", standalone)
+        wait_ms(999)
+        assert mcpx.Sessions.touch("asking")
+        mcpx.Sessions.sweep()
+        assert mcpx.Sessions.exists("idle")
+        wait_ms(1)
+        mcpx.Sessions.sweep()
+        assert !mcpx.Sessions.exists("idle")
+        assert mcpx.Sessions.exists("asking")
+        assert mcpx.Sessions.exists("listening")
+        assert mcpx.Sessions.exists(mcpx.STDIO_SESSION)
+        // Once its client goes, the session's time runs out too.
+        mcpx.Sessions.drop_stream(standalone)
+        wait_ms(1_000)
+        mcpx.Sessions.sweep()
+        assert !mcpx.Sessions.exists("asking")
+        assert !mcpx.Sessions.exists("listening")
+        assert mcpx.Sessions.exists(mcpx.STDIO_SESSION)
+        assert !mcpx.Sessions.touch("idle")
+    }
+}
+
+test "sessions: closing a session forgets its responses and cancellations" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
+        let n = mcpx.Sessions.next_request_id("s")
+        mcpx.Sessions.deliver("s", "${n}", "{\"jsonrpc\":\"2.0\",\"id\":${n},\"result\":{}}")
+        mcpx.Sessions.cancel("s", "7")
+        assert mcpx.Sessions.is_cancelled("s", "7")
+        assert mcpx.Sessions.close("s")
+        // The same id again is a new session, holding nothing of the old one.
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
+        assert mcpx.Sessions.take_response("s", "${n}") == .None
+        assert !mcpx.Sessions.is_cancelled("s", "7")
+    }
+}
+
+test "sessions: a response is kept only while the server waits for it" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
+        // To a request the server never sent.
+        mcpx.Sessions.deliver("s", "99", "{}")
+        assert mcpx.Sessions.take_response("s", "99") == .None
+        // Too late: the request stopped waiting.
+        let late = mcpx.Sessions.next_request_id("s")
+        mcpx.Sessions.forget_response("s", "${late}")
+        mcpx.Sessions.deliver("s", "${late}", "{}")
+        assert mcpx.Sessions.take_response("s", "${late}") == .None
+        // In time, once.
+        let n = mcpx.Sessions.next_request_id("s")
+        mcpx.Sessions.deliver("s", "${n}", "first")
+        mcpx.Sessions.deliver("s", "${n}", "second")
+        assert mcpx.Sessions.take_response("s", "${n}") == .Some("first")
+        assert mcpx.Sessions.take_response("s", "${n}") == .None
+        // A session that doesn't exist holds nothing.
+        assert mcpx.Sessions.next_request_id("gone") == 0
+        mcpx.Sessions.deliver("gone", "1", "{}")
+        assert mcpx.Sessions.take_response("gone", "1") == .None
+    }
+}
+
+test "sessions: capabilities and subscriptions stop at max_session_bytes" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        mcpx.Sessions.open("s", mcpx.SessionLimits { max_session_bytes: 100 })
+        assert !mcpx.Sessions.set_client("s", "2025-11-25", "{\"x\":\"${"y".repeat(100)}\"}")
+        assert mcpx.Sessions.client_capabilities("s") == "{}"
+        assert mcpx.Sessions.set_client("s", "2025-11-25", "{}")
+        let uri = "test://${"u".repeat(33)}"
+        assert uri.len() == 40
+        assert mcpx.Sessions.subscribe("s", "${uri}1")
+        assert mcpx.Sessions.subscribe("s", "${uri}2")
+        // 2 bytes of capabilities and 82 of URIs: a third doesn't fit, the same one again does.
+        assert !mcpx.Sessions.subscribe("s", "${uri}3")
+        assert mcpx.Sessions.subscribe("s", "${uri}2")
+        assert mcpx.Sessions.subscribers("${uri}3").is_empty()
+        mcpx.Sessions.unsubscribe("s", "${uri}1")
+        assert mcpx.Sessions.subscribe("s", "${uri}3")
+        assert mcpx.Sessions.subscribers("${uri}3") == ["s"]
+        assert !mcpx.Sessions.set_agent("s", "n".repeat(20), "")
+        assert mcpx.Sessions.set_agent("s", "n".repeat(10), "")
+    }
+}
+
+test "sessions: cancellations past max_session_bytes forget the oldest" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        // 2 bytes of capabilities and room for four 2-byte ids.
+        mcpx.Sessions.open("s", mcpx.SessionLimits { max_session_bytes: 10 })
+        for i in 10..20 { mcpx.Sessions.cancel("s", "${i}") }
+        assert !mcpx.Sessions.is_cancelled("s", "15")
+        for i in 16..20 { assert mcpx.Sessions.is_cancelled("s", "${i}") }
+        mcpx.Sessions.cancel("s", "x".repeat(11))
+        assert !mcpx.Sessions.is_cancelled("s", "x".repeat(11))
+    }
+}
+
+test "sessions: a stream whose client left is dropped after resume_ms, unless resumed" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        mcpx.Sessions.open("s", mcpx.SessionLimits { resume_ms: 1_000 })
+        let lost = mcpx.Sessions.open_stream("s", .Sse)
+        let back = mcpx.Sessions.open_stream("s", .Sse)
+        let polled = mcpx.Sessions.open_stream("s", .Sse)
+        for stream in [lost, back, polled] { let _ = mcpx.Sessions.emit(stream, "x".repeat(1_000)) }
+        mcpx.Sessions.left(lost)
+        mcpx.Sessions.left(back)
+        mcpx.Sessions.detach(polled)
+        wait_ms(999)
+        mcpx.Sessions.sweep()
+        assert mcpx.Sessions.backlog(lost, 0).known
+        assert mcpx.Sessions.resume(back, 0)
+        wait_ms(1)
+        mcpx.Sessions.sweep()
+        assert !mcpx.Sessions.backlog(lost, 0).known
+        assert !mcpx.Sessions.backlog(polled, 0).known
+        assert mcpx.Sessions.backlog(back, 0).events.len() == 1
+        wait_ms(5_000)
+        mcpx.Sessions.sweep()
+        assert mcpx.Sessions.backlog(back, 0).known
+    }
+}
+
+test "sessions: messages past max_backlog_bytes go out but aren't kept, and the stream can't resume" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        mcpx.Sessions.open("s", mcpx.SessionLimits { max_backlog_bytes: 100 })
+        let kept = mcpx.Sessions.open_stream("s", .Sse)
+        let big = mcpx.Sessions.open_stream("s", .Sse)
+        assert mcpx.Sessions.emit(kept, "k".repeat(60)) == 1
+        // The two together are more than 100 bytes, so the second stream keeps nothing.
+        assert mcpx.Sessions.emit(big, "b".repeat(50)) == 1
+        assert mcpx.Sessions.emit(big, "c".repeat(50)) == 2
+        let sent = mcpx.Sessions.take_out(big).text
+        assert sent.contains("id: ${mcpx.event_id(big, 1)}\ndata: ${"b".repeat(50)}")
+        assert sent.contains("id: ${mcpx.event_id(big, 2)}\ndata: ${"c".repeat(50)}")
+        let b = mcpx.Sessions.backlog(big, 0)
+        assert b.known
+        assert !b.resumable
+        assert b.events.is_empty()
+        assert mcpx.Sessions.backlog(kept, 0).resumable
+        // It can't be resumed, so once its client leaves it's dropped at once.
+        mcpx.Sessions.left(big)
+        assert !mcpx.Sessions.resume(big, 0)
+        mcpx.Sessions.sweep()
+        assert !mcpx.Sessions.backlog(big, 0).known
+        // Dropping a stream frees its share.
+        let next = mcpx.Sessions.open_stream("s", .Sse)
+        assert mcpx.Sessions.emit(next, "n".repeat(50)) == 1
+        assert !mcpx.Sessions.backlog(next, 0).resumable
+        mcpx.Sessions.drop_stream(kept)
+        let last = mcpx.Sessions.open_stream("s", .Sse)
+        assert mcpx.Sessions.emit(last, "l".repeat(100)) == 1
+        assert mcpx.Sessions.backlog(last, 0).events.len() == 1
+        // So does closing the session.
+        assert mcpx.Sessions.close("s")
+        mcpx.Sessions.open("s", mcpx.SessionLimits { max_backlog_bytes: 100 })
+        let again = mcpx.Sessions.open_stream("s", .Sse)
+        assert mcpx.Sessions.emit(again, "a".repeat(100)) == 1
+        assert mcpx.Sessions.backlog(again, 0).resumable
+    }
+}
+
+test "sessions: a standalone stream keeps no messages" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
+        let stream = mcpx.Sessions.open_stream("s", .Sse)
+        mcpx.Sessions.set_standalone("s", stream)
+        assert mcpx.Sessions.emit(stream, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}") == 1
+        assert mcpx.Sessions.take_out(stream).text.contains("list_changed")
+        let b = mcpx.Sessions.backlog(stream, 0)
+        assert b.events.is_empty()
+        assert !b.resumable
+    }
+}

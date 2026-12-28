@@ -172,7 +172,9 @@ returned. Notifications and client responses get `202 Accepted`. Otherwise, on 2
   a priming event (an id and a `retry`), carries the handler's messages, and ends with the
   response. Other requests get a JSON response.
 - `initialize` creates a session and returns its id in `Mcp-Session-Id`. Later requests
-  without a session id get `400`, and an unknown session gets `404`.
+  without a session id get `400`, and an unknown session gets `404`. A session ends when it's
+  been idle too long or when too many others are open (`HttpConfig.sessions`); its client then
+  gets `404` and, as the spec requires, starts a new session with `initialize`.
 - `GET` opens the session's standalone SSE stream. With `Last-Event-ID`, it resumes a stream
   instead and replays what the client missed.
 - `DELETE` ends the session.
@@ -200,6 +202,24 @@ On 2026-07-28:
 | `retry_ms` | `500` | The `retry` a stream asks clients to wait before reconnecting. |
 | `more_paths` | `[]` | More endpoint paths or patterns (see [Many endpoints](#many-endpoints-from-one-process)). |
 | `on_tie` | `.Mcp` | Who answers a `GET` of `path` that the site has a route for too, when its `Accept` ranks `text/event-stream` as high as anything else (see [Mounting](#mounting-in-a-sites-own-routes)). |
+| `sessions` | `SessionLimits {}` | How many 2025-11-25 sessions there may be, what each holds, and how long they and their streams last (below). |
+
+`sessions` bounds the memory that clients can make the server hold. `0` turns a limit off.
+
+| `SessionLimits` field | Default | Meaning |
+|---|---|---|
+| `max_sessions` | `1000` | Sessions open at once. An `initialize` past it ends the session unused longest, preferring one with no open stream and no running request. |
+| `idle_ms` | `1800000` | How long a session lasts with no request, no open stream and no running request. |
+| `max_session_bytes` | 64 KiB | What one session keeps from its client: its capabilities, `clientInfo.name` and `User-Agent`, the URIs it subscribed to, and the ids of requests it cancelled. An `initialize` or `resources/subscribe` that doesn't fit gets `-32602`; the oldest cancellations are forgotten. |
+| `resume_ms` | `60000` | How long a request's stream waits for a `Last-Event-ID` resume once its connection has ended. Then it's dropped, and a resume gets `404`. |
+| `max_backlog_bytes` | 16 MiB | The messages kept for resumes, across all sessions' streams. A stream whose next message doesn't fit still gets its messages while connected, but keeps none: it can't be resumed. |
+
+```blood
+let config = mcpx.HttpConfig { sessions: mcpx.SessionLimits { max_sessions: 200, idle_ms: 600_000 } }
+mcpx.serve_http(server, config, listener)
+```
+
+A client's responses to the server's requests are kept only while the server waits for them.
 
 `listen_local` binds `127.0.0.1` only. A request whose `Host` or `Origin` names a host not in
 `allowed_hosts` gets `403`, which protects a local server from DNS rebinding.
@@ -779,6 +799,9 @@ input until it ends, on either revision. Requests run on up to `workers` tasks, 
 waiting on the client (for sampling, say) doesn't stop the server from reading the reply.
 Nothing else may write to standard output; log to standard error.
 
+There's one session, opened with `mcpx.STDIO_LIMITS`: it never expires and isn't ended to make
+room for others, and its other limits are `SessionLimits`' defaults.
+
 ## Limitations
 
 ### SSE streams
@@ -789,15 +812,17 @@ Nothing else may write to standard output; log to standard error.
   waiting. Raise `HttpConfig.workers` for servers with long calls. Open streams with no
   handler running (standalone `GET`, `subscriptions/listen`, `events/stream`, resumed
   streams) hold no worker.
-- **Stream messages stay in memory.**
-  - A request's stream keeps its messages until they're delivered. If the connection dropped
-    (or the handler called `mcpx.close_connection`), they wait for a client to resume with
-    `Last-Event-ID`, or for the session to end.
-  - A standalone `GET` stream keeps every message sent on it for as long as it's open.
-  - Sessions never expire, so a client that never sends `DELETE` leaves its session and its
-    streams behind until the server stops.
-- **A standalone stream can't be resumed.** It's dropped when its connection closes. A
-  `Last-Event-ID` naming it gets `404`, and what was sent while no client listened is lost.
+- **Stream messages stay in memory for a while.**
+  - A request's stream keeps its messages, up to `SessionLimits.max_backlog_bytes` across all
+    streams, until it's delivered. If the connection dropped (or the handler called
+    `mcpx.close_connection`), they wait `resume_ms` for a client to resume with
+    `Last-Event-ID`. A message sent while no client is connected, on a stream that has no room
+    left to keep it, is lost.
+  - A session that never sends `DELETE` lasts until it's idle for `idle_ms`, or until
+    `max_sessions` others push it out. Expired sessions and streams are found once a second.
+- **A standalone stream can't be resumed.** It keeps no messages and is dropped when its
+  connection closes. A `Last-Event-ID` naming it gets `404`, and what was sent while no client
+  listened is lost.
 - **No stream means no notification.** A message that isn't part of a request, such as
   `mcpx.resource_updated`, goes only to 2025-11-25 standalone streams and 2026-07-28 listen
   streams. When none is open, the message is dropped.
@@ -860,7 +885,8 @@ blood check && blood lint
 | `events_compat_tests.blood` | `KnownClients`: ChatGPT's dialect on 2025 sessions, `capabilities.events`, `eventId` webhook-ids, optional `Mcp-Name` |
 | `client_events_tests.blood` | The Events client against this server |
 | `events_interop_tests.blood` | AI SDK, TanStack AI, Mastra and the Python SDK's Events client, over webhooks (Docker) |
-| `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by closing the connection, idle keep-alive connections that hold no worker, `max_connections`, mounting in a site's routes (shared `GET /`, `Accept` ranking, the site's `check_head`, a clashing `POST`) |
+| `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by closing the connection, idle keep-alive connections that hold no worker, `max_connections`, `max_sessions` and `resume_ms` over HTTP, mounting in a site's routes (shared `GET /`, `Accept` ranking, the site's `check_head`, a clashing `POST`) |
+| `sessions_tests.blood` | Session limits on a test clock: `max_sessions`, idle expiry, `max_session_bytes`, responses kept only while awaited, what `close` forgets, `resume_ms`, `max_backlog_bytes`, standalone streams keeping nothing |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |
 | `readme_tests.blood` | The examples in this README |

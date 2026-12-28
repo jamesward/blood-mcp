@@ -28,7 +28,7 @@ test "parse refuses what isn't JSON-RPC 2.0" {
 
 test "initialize negotiates the version and advertises what the layers offer" {
     provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
-        mcpx.Sessions.open("s")
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
         let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"sampling\":{}},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")?
         assert r.get("protocolVersion")?.as_str() == .Some("2025-06-18")
         let caps = r.get("capabilities")?
@@ -44,6 +44,7 @@ test "initialize negotiates the version and advertises what the layers offer" {
 
 test "initialize answers an unknown version with the latest" {
     provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
         let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")?
         assert r.get("protocolVersion")?.as_str() == .Some("2025-11-25")
     }
@@ -104,7 +105,7 @@ test "completion/complete filters by prefix" {
 
 test "logging/setLevel filters later log messages" {
     provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
-        mcpx.Sessions.open("s")
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
         let stream = mcpx.Sessions.open_stream("s", .Detached)
         let ctx = mcpx.Ctx { session: "s", stream }
         let _ = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"warning\"}}")?
@@ -120,7 +121,7 @@ test "logging/setLevel filters later log messages" {
 
 test "progress goes out only when the client asked for it" {
     provide { std.sys.Host, mcpx.Sessions.Memory } {
-        mcpx.Sessions.open("s")
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
         let stream = mcpx.Sessions.open_stream("s", .Detached)
         mcpx.progress(mcpx.Ctx { session: "s", stream }, 1, 2, "")
         assert mcpx.Sessions.backlog(stream, 0).events.len() == 0
@@ -132,8 +133,8 @@ test "progress goes out only when the client asked for it" {
 
 test "a client's response reaches the waiting request" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
-        mcpx.Sessions.open("s")
-        mcpx.Sessions.set_client("s", "2025-11-25", "{\"sampling\":{}}")
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
+        assert mcpx.Sessions.set_client("s", "2025-11-25", "{\"sampling\":{}}")
         let stream = mcpx.Sessions.open_stream("s", .Detached)
         let got = scope {
             let asker = fork { mcpx.sample_text(mcpx.Ctx { session: "s", stream }, "hi", 10) ?? "failed" }

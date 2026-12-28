@@ -104,7 +104,7 @@ test "readme: bad arguments are a protocol error and a tool failure is a result"
 
 test "readme: logging and progress reach the request's stream" {
     provide { std.sys.Host, mcpx.Sessions.Memory, SlowTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
-        mcpx.Sessions.open("s")
+        mcpx.Sessions.open("s", mcpx.SessionLimits {})
         let stream = mcpx.Sessions.open_stream("s", .Detached)
         let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"count\",\"_meta\":{\"progressToken\":7}}}"
         let reply = mcpx.handle(greeter(), "s", stream, mcpx.parse(call)?)
@@ -142,6 +142,51 @@ test "readme: the greeter serves Streamable HTTP" {
         }
         assert reply.starts_with("HTTP/1.1 200 OK")
         assert reply.contains("\"serverInfo\":{\"name\":\"greeter\",\"version\":\"1.0.0\"}")
+    }
+}
+
+/// The status line and head of a 2025-11-25 `POST` of `body` to the greeter on `port`.
+priv fn post_head(port: u16, session: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let id = if session.is_empty() { "" } else { "Mcp-Session-Id: ${session}\r\n" }
+    let req = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n${id}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    let out = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut out, 65536)? > 0 {}
+    let text = std.text.from_utf8_lossy(out.view_of())
+    text[0..((try text.find("\r\n\r\n")).ok() ?? text.len())].clone()
+}
+
+/// The `Mcp-Session-Id` in `head`, or `""`.
+priv fn session_in(head: str) -> str {
+    for line in head.lines() {
+        if line.lower().starts_with("mcp-session-id:") { return line[15..line.len()].trim() }
+    }
+    ""
+}
+
+test "readme: session limits: past max_sessions the oldest session ends" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, GreeterTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
+        let listener = mcpx.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let server = greeter()
+        let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+        let (first, last) = scope {
+            let serving = fork {
+                let config = mcpx.HttpConfig { sessions: mcpx.SessionLimits { max_sessions: 200, idle_ms: 600_000 } }
+                mcpx.serve_http(server, config, listener)
+            }
+            defer std.tasks.Task.cancel(move serving)
+            let oldest = session_in(post_head(port, "", init)?)
+            let newest = ""
+            for _ in 0..200 { newest = session_in(post_head(port, "", init)?) }
+            (post_head(port, oldest, ping)?, post_head(port, newest, ping)?)
+        }
+        assert first.starts_with("HTTP/1.1 404")
+        assert last.starts_with("HTTP/1.1 200")
     }
 }
 
