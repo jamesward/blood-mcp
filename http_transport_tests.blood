@@ -126,13 +126,15 @@ test "http: requests outside a session are refused" {
 
 test "http: Origin and Host from elsewhere are forbidden (DNS rebinding)" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
-        let (origin, host, local_origin) = with_server { port =>
+        let (origin, null_origin, host, local_origin) = with_server { port =>
             let origin = post(port, "${ACCEPT_BOTH}Origin: http://evil.example.com\r\n", INIT)
+            let null_origin = post(port, "${ACCEPT_BOTH}Origin: null\r\n", INIT)
             let host = exchange(port, "POST /mcp HTTP/1.1\r\nHost: evil.example.com\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}")
             let local_origin = post(port, "${ACCEPT_BOTH}Origin: http://localhost:${port}\r\n", INIT)
-            (origin, host, local_origin)
+            (origin, null_origin, host, local_origin)
         }?
         assert origin.status == 403
+        assert null_origin.status == 403
         assert host.status == 403
         assert local_origin.status == 200
     }
@@ -196,27 +198,96 @@ priv fn modern_post(method: str, name: str, params: str) -> str {
     "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: ${method}\r\n${named}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
 }
 
-test "http: on 2026-07-28 closing the connection cancels the request" {
+/// `slow_compute` for `seconds`.
+priv fn slow_post(seconds: u64) -> str {
+    modern_post("tools/call", "slow_compute", "\"name\":\"slow_compute\",\"arguments\":{\"seconds\":${seconds}},")
+}
+
+/// Serves with one worker and one runner: a second `tools/call` runs only once the first
+/// handler has stopped. Runs `leave` (which starts a 10 s `slow_compute` and goes away), then
+/// answers whether it went, how long the next `tools/call` took, and what it got.
+priv fn after_leaving(keep_alive_ms: u64, leave: u16 -> Result<(), std.sys.IoError>) -> (bool, u64, Exchanged) needs { mcpx.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_config(mcpx.HttpConfig { workers: 1, keep_alive_ms }) { port =>
+        let left = leave(port).is_ok()
+        let start = std.sys.Clock.now()
+        let next = exchange(port, slow_post(0))
+        (left, (std.sys.Clock.now() - start) / 1_000_000, next)
+    }?
+}
+
+/// Starts a 10 s `slow_compute` and resets the connection: a first request's answer left unread
+/// makes the close a reset (RST), not a FIN.
+priv fn leave_reset(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET /nowhere HTTP/1.1\r\nHost: localhost\r\n\r\n${slow_post(10)}").view_of())?
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Net.readable(fd)? == 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    std.sys.Clock.sleep(std.time.millis(200))
+}
+
+/// Starts a 10 s `slow_compute` and closes the connection cleanly (FIN).
+priv fn leave_closed(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(slow_post(10)).view_of())?
+    std.sys.Clock.sleep(std.time.millis(100))
+}
+
+test "http: on 2026-07-28 a reset connection cancels its request at once" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
-        let listener = mcpx.listen_local(0)?
-        defer std.sys.Net.close_quiet(move listener)
-        let port = std.sys.Net.local_port(listener)?
-        let (waited_ms, next) = scope {
-            // One worker: the second request is served only once the first handler has stopped.
-            let server = fork { mcpx.serve_http(mcpx.conformance.server(), mcpx.HttpConfig { workers: 1 }, listener) }
-            defer std.tasks.Task.cancel(move server)
-            let slow = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-            let sent = try std.sys.Net.send(slow, std.bytes.of_str(modern_post("tools/call", "slow_compute", "\"name\":\"slow_compute\",\"arguments\":{\"seconds\":10},")).view_of())
-            std.sys.Clock.sleep(std.time.millis(200))
-            std.sys.Net.close_quiet(move slow)
-            sent?
-            let start = std.sys.Clock.now()
-            let next = exchange(port, modern_post("tools/list", "", ""))
-            ((std.sys.Clock.now() - start) / 1_000_000, next)
-        }
+        // No keep-alive comments: the reset alone ends it.
+        let (left, waited_ms, next) = after_leaving(0) { port => try leave_reset(port) }?
+        assert left
         assert next.status == 200
-        assert next.body.contains("\"tools\":[")
-        assert waited_ms < 5_000
+        assert next.body.contains("computed result after 0")
+        assert waited_ms < 2_000
+    }
+}
+
+test "http: on 2026-07-28 a cleanly closed connection cancels its request by the next keep-alive" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        // pkg/http keeps a worker route open past the client's FIN (anomalyco/blood#7369), so
+        // the request ends at the first write that fails: the answer turns into an SSE stream
+        // at 300 ms, whose head or first comment does.
+        let (left, waited_ms, next) = after_leaving(300) { port => try leave_closed(port) }?
+        assert left
+        assert next.status == 200
+        assert next.body.contains("computed result after 0")
+        assert waited_ms < 2_000
+    }
+}
+
+test "http: on 2026-07-28 a client that only half-closes its connection gets its answer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        let got = with_server { port =>
+            try {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, std.bytes.of_str(slow_post(1)).view_of())?
+                std.sys.Net.shutdown_write(fd)?
+                let out = std.bytes.Bytes.new()
+                while std.sys.Net.recv_upto(fd, mut out, 65_536)? > 0 {}
+                std.text.from_utf8_lossy(out.view_of())
+            }
+        }?
+        assert got.ok() is .Some(text) && text.contains("computed result after 1")
+    }
+}
+
+test "http: on 2026-07-28 an answer slower than keep_alive_ms comes on an SSE stream with comments" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        let (slow, quick) = with_config(mcpx.HttpConfig { workers: 2, keep_alive_ms: 200 }) { port =>
+            (exchange(port, slow_post(1)), exchange(port, slow_post(0)))
+        }?
+        assert slow.status == 200
+        assert slow.head.lower().contains("content-type: text/event-stream")
+        assert slow.body.starts_with(":\r\n\r\n")
+        assert slow.body.contains("data: {\"jsonrpc\":\"2.0\",\"result\":")
+        assert slow.body.contains("computed result after 1")
+        assert slow.body.ends_with(",\"id\":1}\n\n")
+        assert quick.head.lower().contains("content-type: application/json")
+        assert quick.body.contains("computed result after 0")
     }
 }
 

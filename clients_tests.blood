@@ -117,7 +117,7 @@ priv fn open_who_stream(port: u16, ip: str) -> (i32, str) needs { std.sys.Net } 
 
 test "clients: past max_streams_per_client a client's next stream is -32025; others, and anonymous ones, aren't" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ClientFeatures } {
-        let config = mcpx.HttpConfig { workers: 4, trusted_proxies: 1, max_streams_per_client: 1 }
+        let config = mcpx.HttpConfig { workers: 4, trusted_proxies: 1, max_streams_per_client: 1, keep_alive_ms: 200 }
         let (first, refused, other, anon_a, anon_b, after) = with_config(config) { port =>
             let (a, first) = open_who_stream(port, "203.0.113.1")
             let (b, refused) = open_who_stream(port, "203.0.113.1")
@@ -128,9 +128,11 @@ test "clients: past max_streams_per_client a client's next stream is -32025; oth
             let (e, anon_b) = open_who_stream(port, "")
             close_raw(d)
             close_raw(e)
-            // Once its stream closes, the client may open another.
+            // Once its stream closes, the client may open another. pkg/http keeps a worker
+            // route open past the client's FIN (anomalyco/blood#7369): the server finds out at
+            // the first keep-alive comment that fails, within about one `keep_alive_ms`.
             close_raw(a)
-            std.sys.Clock.sleep(std.time.millis(300))
+            std.sys.Clock.sleep(std.time.millis(1_000))
             let (f, after) = open_who_stream(port, "203.0.113.1")
             close_raw(f)
             (first, refused, other, anon_a, anon_b, after)

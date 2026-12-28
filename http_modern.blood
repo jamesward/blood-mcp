@@ -32,21 +32,30 @@ priv fn mcpx.respond_modern(move server: mcpx.Server, config: mcpx.HttpConfig, c
     if streams_messages(msg.method) && (!mcpx.progress_token(msg.params).is_empty() || !meta.log_level.is_empty()) {
         let stream = mcpx.Sessions.open_stream("", .Events)
         if !principal.is_empty() { mcpx.Sessions.set_principal("", stream, principal) }
+        mcpx.Sessions.set_ping(stream, ":\r\n\r\n", config.keep_alive_ms)
         track(table, conn, stream, .Modern)
         let _ = jobs.send(Job.Modern { server: move server, stream, msg: msg.clone(), meta, streaming: true })
         return respond_stream(stream)
     }
-    // A `.Reply` sink lets a task-augmented call answer early with its `CreateTaskResult`, so
-    // a call that may become a task runs on a runner, and this worker waits for its answer.
+    // A request that may take long runs on a runner, and this worker waits for its answer: a
+    // `.Reply` sink lets a task-augmented call answer early with its `CreateTaskResult`, and
+    // past `keep_alive_ms` the answer goes out on an SSE stream with keep-alive comments,
+    // since only a failed write tells that a client closed its connection cleanly.
     let stream = mcpx.Sessions.open_stream("", .Reply)
     if !principal.is_empty() { mcpx.Sessions.set_principal("", stream, principal) }
     track(table, conn, stream, .Waiting)
-    if msg.method == "tools/call" && (server.tasks || !server.deferred_task_tools.is_empty()) {
+    if streams_messages(msg.method) {
         let _ = jobs.send(Job.Modern { server: move server, stream, msg: msg.clone(), meta, streaming: false })
+        let until = std.sys.Clock.now() + config.keep_alive_ms * 1_000_000
         let answer = loop {
             if mcpx.Sessions.answer(stream) is .Some(a) { break Option<mcpx.Answer>.Some(a) }
             // Closing the connection cancels the request: the handler sees it, and stops.
             if mcpx.Sessions.peer_gone(stream) || std.tasks.scope_cancelled() { break Option<mcpx.Answer>.None }
+            if config.keep_alive_ms > 0 && std.sys.Clock.now() >= until {
+                mcpx.Sessions.set_ping(stream, ":\r\n\r\n", config.keep_alive_ms)
+                track(table, conn, stream, .Promoted)
+                return respond_stream(stream)
+            }
             std.sys.Clock.sleep(std.time.millis(1))
         }
         untrack(table, conn)
@@ -178,7 +187,7 @@ priv fn mcpx.listen(server: mcpx.Server, config: mcpx.HttpConfig, conn: u64, tab
     let ack = "{\"notifications\":${mcpx.filter_json(filter)},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${msg.id}}}"
     let _ = mcpx.Sessions.emit(stream, mcpx.notification("notifications/subscriptions/acknowledged", ack))
     mcpx.Sessions.add_listener(stream, msg.id, filter)
-    mcpx.Sessions.set_ping(stream, ":\r\n\r\n", 15_000)
+    mcpx.Sessions.set_ping(stream, ":\r\n\r\n", config.keep_alive_ms)
     track(table, conn, stream, .Listen)
     respond_stream(stream)
 }
@@ -253,6 +262,7 @@ priv fn mcpx.stream_events(server: mcpx.Server, config: mcpx.HttpConfig, conn: u
         },
     }
     let stream = mcpx.Sessions.open_stream("", .Events)
+    mcpx.Sessions.set_ping(stream, ":\r\n\r\n", config.keep_alive_ms)
     track(table, conn, stream, .Modern)
     let _ = jobs.send(Job.Push { start, id: msg.id.clone(), principal: principal.clone(), stream })
     respond_stream(stream)

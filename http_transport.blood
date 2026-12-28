@@ -36,6 +36,13 @@ pub struct mcpx.HttpConfig {
     pub sessions: mcpx.SessionLimits = mcpx.SessionLimits {}
     /// The `retry` (ms) the server asks a client to wait before reconnecting to a stream.
     pub retry_ms: u64 = 500
+    /// How long an SSE stream may go without a byte before the server sends a comment. A
+    /// client that closed its connection cleanly is noticed only when a write fails, so it's
+    /// noticed within about this long: its request is then cancelled and its stream counts no
+    /// more against `max_streams_per_client`. A 2026-07-28 request that would answer with JSON
+    /// and hasn't answered by then answers on an SSE stream instead, so that the comments can
+    /// go out. `0` sends none.
+    pub keep_alive_ms: u64 = 15_000
     /// Who answers a `GET` of `path` that the program has a route for too, when its `Accept`
     /// ranks `text/event-stream` as high as anything else it lists.
     pub on_tie: mcpx.Tie = .Mcp
@@ -210,6 +217,9 @@ priv enum ConnKind {
     Modern
     /// A worker waiting for the answer to a request a runner handles.
     Waiting
+    /// A request a runner handles that took longer than `keep_alive_ms`: its answer goes out
+    /// on an SSE stream, with keep-alive comments until then.
+    Promoted
     /// A session's standalone `GET` stream.
     Standalone
     /// A `subscriptions/listen` stream.
@@ -694,8 +704,14 @@ priv layer McpExchange(server: mcpx.Server, config: mcpx.HttpConfig, auth: Optio
     }
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let key = mcpx.conn_key(shard, meta.conn_id)
-        let ours = std.sync.Shared.with_mutex(table) { mut t => t.conns.contains(key) }
-        if !ours { return http.Exchange.pull(meta, flight, mut out) }
+        let found = std.sync.Shared.with_mutex(table) { mut t => t.conns.get_cloned(key) }
+        let .Some((stream, kind)) = found else { return http.Exchange.pull(meta, flight, mut out) }
+        if kind is .Promoted && mcpx.Sessions.answer(stream) is .Some(a) {
+            // The runner is done with it: from here it's a 2026-07-28 SSE answer like any other.
+            let _ = mcpx.Sessions.send_raw(stream, "data: ${a.body}\n\n")
+            mcpx.Sessions.end_out(stream)
+            mcpx.track(table, key, stream, .Modern)
+        }
         let o = mcpx.Sessions.take_out(flight.raw())
         out.push_str(o.text)
         if o.end { http.PullStep.Done } else if o.text.is_empty() { http.PullStep.Wait } else { http.PullStep.More }
@@ -718,6 +734,11 @@ priv layer McpExchange(server: mcpx.Server, config: mcpx.HttpConfig, auth: Optio
                 if normal { mcpx.Sessions.drop_stream(stream) } else { mcpx.Sessions.left(stream) }
             },
             .Waiting => if !normal { mcpx.Sessions.left(stream) },
+            .Promoted => {
+                // Closing the connection cancels the request; the runner lets go of it too.
+                mcpx.Sessions.left(stream)
+                mcpx.Sessions.let_go(stream)
+            },
             .Standalone => {
                 let session = mcpx.Sessions.session_of(stream)
                 if !session.is_empty() && mcpx.Sessions.standalone(session) == stream { mcpx.Sessions.set_standalone(session, 0) }
@@ -884,7 +905,11 @@ priv fn mcpx.respond(server: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>, t
     if !mcpx.host_allowed(config, mcpx.host_of_authority(req.host)) {
         return mcpx.respond_rpc_error(403, jsonrpc.RpcError.invalid_request_msg("Host not allowed"), "")
     }
-    if !req.origin.is_empty() && !mcpx.host_allowed(config, mcpx.host_of_origin(req.origin)) {
+    let origin_host = match try std.url.parse(req.origin) {
+        .Ok(u) => u.host.clone(),
+        .Err(_) => "",
+    }
+    if !req.origin.is_empty() && !mcpx.host_allowed(config, origin_host) {
         return mcpx.respond_rpc_error(403, jsonrpc.RpcError.invalid_request_msg("Origin not allowed"), "")
     }
     if !(req.method is .Post) && !req.protocol.is_empty() && !mcpx.supports_version(req.protocol) {
@@ -975,6 +1000,7 @@ priv fn mcpx.respond_post(base: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>
     // then the response.
     let stream = mcpx.Sessions.open_stream(req.session, .Sse)
     let _ = mcpx.Sessions.send_raw(stream, "id: ${mcpx.event_id(stream, 0)}\nretry: ${config.retry_ms}\ndata: \n\n")
+    mcpx.Sessions.set_ping(stream, ": ping\n\n", config.keep_alive_ms)
     mcpx.track(table, w.conn, stream, .Legacy)
     let _ = jobs.send(Job.Legacy { server: move server, session: req.session.clone(), stream, msg: msg.clone(), client: client.clone() })
     mcpx.respond_stream(stream)
@@ -1011,13 +1037,14 @@ priv fn mcpx.respond_get(w: Wiring, table: std.sync.Shared<std.sync.Mutex<ConnTa
             return mcpx.respond_plain(404, "unknown stream", "")
         }
         let _ = mcpx.Sessions.resume(stream, seq)
+        mcpx.Sessions.set_ping(stream, ": ping\n\n", w.config.keep_alive_ms)
         mcpx.track(table, w.conn, stream, .Legacy)
         return mcpx.respond_stream(stream)
     }
     let stream = mcpx.Sessions.open_stream(req.session, .Sse)
     mcpx.Sessions.set_standalone(req.session, stream)
     let _ = mcpx.Sessions.send_raw(stream, "id: ${mcpx.event_id(stream, 0)}\nretry: ${w.config.retry_ms}\ndata: \n\n")
-    mcpx.Sessions.set_ping(stream, ": ping\n\n", 15_000)
+    mcpx.Sessions.set_ping(stream, ": ping\n\n", w.config.keep_alive_ms)
     mcpx.track(table, w.conn, stream, .Standalone)
     mcpx.respond_stream(stream)
 }
@@ -1040,17 +1067,6 @@ pub fn mcpx.host_of_authority(authority: str) -> str {
     authority[0..colon].lower()
 }
 
-/// The host part of an `Origin` header value: `http://localhost:3000` → `localhost`.
-pub fn mcpx.host_of_origin(origin: str) -> str {
-    let scheme_end = try origin.find("://")
-    let start = match scheme_end {
-        .Ok(at) => at + 3,
-        .Err(_) => 0,
-    }
-    let rest = origin[start..origin.len()]
-    let slash = (try rest.find("/")).ok() ?? rest.len()
-    mcpx.host_of_authority(rest[0..slash].clone())
-}
 
 /// A new session id: 128 random bits as hex.
 priv fn mcpx.new_session_id() -> str needs { std.sys.Random } {
