@@ -39,6 +39,11 @@ pub struct mcpx.Ctx {
     pub task_poll_ms: u64 = 500
     /// The server's identity, for results a handler sends itself.
     pub server_info: str = "{}"
+    /// Who sent the request, for limits per client (see `mcpx.client_key`): the principal, the
+    /// IP address, the session, or `mcpx.ANONYMOUS_CLIENT`.
+    pub client: str = "anonymous"
+    /// The answering server's `mcpx.Server.endpoint`.
+    pub endpoint: str = ""
 }
 
 pub shareable service mcpx.Tools {

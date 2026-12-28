@@ -122,6 +122,85 @@ test "skills: skills/get answers a served skill and -32602 for any other URI" {
     }
 }
 
+test "skills: a skill without its contents is listed and described as before, and holds no bytes" {
+    let full = pdf_skill()?
+    let kept = full.without_contents()
+    for f in kept.files {
+        assert f.stored
+        assert f.content.is_empty()
+    }
+    assert mcpx.skill_entry(kept) == mcpx.skill_entry(full)
+    assert std.json.encode(mcpx.skill_resources([kept.clone()])) == std.json.encode(mcpx.skill_resources([full.clone()]))
+    let dir = std.json.Value.parse("{\"uri\":\"skill://pdf-processing/templates\"}")?
+    assert mcpx.read_skill_directory([kept.clone()], dir)? == mcpx.read_skill_directory([full.clone()], dir)?
+    let listed = std.json.Value.parse("{}")?
+    assert mcpx.list_skills([kept.clone()], listed)? == mcpx.list_skills([full.clone()], listed)?
+    // Its bytes are the program's to serve.
+    assert mcpx.read_skill_file([kept.clone()], "skill://pdf-processing/SKILL.md").is_none()
+    assert skill_error("skill://pdf-processing", kept.files).contains("has no bytes")
+}
+
+/// Serves the bytes of `pdf_skill`'s files for the endpoint `pdf`, as a program that keeps its
+/// skills' bytes would.
+priv layer StoredSkillBytes: mcpx.Resources {
+    fn list() -> Vec<mcpx.Resource> { [] }
+    fn templates() -> Vec<mcp.Resource.Template> { [] }
+    fn read(ctx: mcpx.Ctx, uri: str) -> Vec<mcpx.ResourceContents> fails { jsonrpc.RpcError } {
+        if ctx.endpoint != "pdf" { fail mcp.resource_not_found(uri) }
+        let full = (try pdf_skill()).ok() ?? fail mcp.resource_not_found(uri)
+        let c = mcpx.read_skill_file([full], uri) ?? fail mcp.resource_not_found(uri)
+        [c]
+    }
+}
+
+priv bundle StoredSkillFeatures = { mcpx.Sessions.Memory, mcpx.Tools.None, StoredSkillBytes, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None }
+
+priv fn skill_server(skills: Vec<mcpx.Skill>, endpoint: str) -> mcpx.Server {
+    mcpx.Server { info: mcp.Implementation { name: "t", version: "1" }, skills: skills.clone(), endpoint: endpoint.clone() }
+}
+
+test "skills: a stored file is read from the Resources layer, which knows the endpoint" {
+    provide { std.sys.Host, StoredSkillFeatures } {
+        let server = skill_server([pdf_skill()?.without_contents()], "pdf")
+        let read = mcpx.handle(server, "", 0, mcpx.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://pdf-processing/templates/invoice.md\"}}")?)
+        let c = std.json.Value.parse(read)?.get("result")?.get("contents")?.at(0)?
+        assert c.get("text")?.as_str() == .Some("# Invoice\n\nCustomer:\nAmount:\n")
+        assert c.get("mimeType")?.as_str() == .Some("text/markdown")
+        let listed = mcpx.handle(server, "", 0, mcpx.parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}")?)
+        assert listed.contains("\"uri\":\"skill://pdf-processing/templates/invoice.md\"")
+        assert listed.contains("\"size\":29")
+        // Another endpoint's server doesn't have them.
+        let elsewhere = mcpx.handle(skill_server([pdf_skill()?.without_contents()], "other"), "", 0, mcpx.parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://pdf-processing/SKILL.md\"}}")?)
+        assert elsewhere.contains("\"error\"")
+    }
+}
+
+/// A skill with one file of `bytes` bytes.
+priv fn big_skill(bytes: u64) -> mcpx.Skill fails { mcpx.SkillError } {
+    mcpx.skill("skill://pdf-processing", [mcpx.SkillFile.text("SKILL.md", SKILL_MD), mcpx.SkillFile { path: "data.bin", content: std.bytes.of_str("x".repeat(bytes)) }])?
+}
+
+test "skills: a server holding skills without their contents copies and answers in kilobytes" {
+    provide { std.sys.Host, StoredSkillFeatures } {
+        let full = big_skill(4_194_304)?
+        let inline = skill_server([full.clone()], "pdf")
+        let kept = skill_server([full.without_contents()], "pdf")
+        let list = mcpx.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"skills/list\"}")?
+        // What a request costs on top of the response: the server it's answered with (a copy,
+        // as an `mcpx.Servers` layer makes one), and the answer.
+        let before = std.perf.heap_bytes()
+        let a = inline.clone()
+        let _ = mcpx.handle(a, "", 0, list)
+        let inline_bytes = std.perf.heap_bytes() - before
+        let middle = std.perf.heap_bytes()
+        let b = kept.clone()
+        let _ = mcpx.handle(b, "", 0, list)
+        let kept_bytes = std.perf.heap_bytes() - middle
+        assert inline_bytes > 4_194_304
+        assert kept_bytes < 262_144
+    }
+}
+
 test "skills: the fixture skills build" {
     assert mcpx.conformance.skills()?.len() == 2
 }

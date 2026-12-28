@@ -6,6 +6,12 @@
 /// put them in `mcpx.Server.skills`. The server then declares the extension with
 /// `directoryRead: true`, lists every skill file in `resources/list`, and serves them from
 /// `resources/read`, ahead of the `mcpx.Resources` layer.
+///
+/// A server is a value, copied for the requests it answers. A program with many or large skills
+/// can keep their bytes itself: it puts `skill.without_contents()` in `mcpx.Server.skills`, which
+/// keeps each file's path, size and digest, and its `mcpx.Resources` layer answers
+/// `resources/read` for those files (`mcpx.read_skill_file` on the skills it kept, say, found by
+/// `ctx.endpoint`).
 namespace mcpx
 
 pub const mcpx.SKILLS_EXTENSION: str = "io.modelcontextprotocol/skills"
@@ -27,6 +33,13 @@ pub struct mcpx.SkillFile {
     pub content: Vec<u8>
     /// Empty: chosen from the file's extension.
     pub mime_type: str = ""
+    /// The program keeps the bytes, not `content` (see `mcpx.Skill.without_contents`): its
+    /// `mcpx.Resources` layer serves them. `size` and `digest` describe them.
+    pub stored: bool = false
+    /// A stored file's size in bytes.
+    pub size: u64 = 0
+    /// A stored file's digest, `sha256:` and 64 hex digits.
+    pub digest: str = ""
 }
 
 /// A text file of a skill.
@@ -48,6 +61,22 @@ pub struct mcpx.Skill {
 /// The URI of the skill's `SKILL.md`.
 pub fn mcpx.Skill.uri(s: mcpx.Skill) -> str { "${s.root}/SKILL.md" }
 
+/// `s` without its files' bytes: each file is `stored`, with its size and digest, so a server
+/// holding it lists and describes the skill as before, and copies only that. Its `mcpx.Resources`
+/// layer serves the files' bytes.
+pub fn mcpx.Skill.without_contents(s: mcpx.Skill) -> mcpx.Skill {
+    let files: Vec<mcpx.SkillFile> = []
+    for f in s.files {
+        files.push(mcpx.SkillFile { path: f.path.clone(), content: [], mime_type: f.mime_type.clone(), stored: true, size: mcpx.skill_file_size(f), digest: mcpx.skill_digest(f) })
+    }
+    mcpx.Skill { root: s.root.clone(), frontmatter: s.frontmatter.clone(), name: s.name.clone(), description: s.description.clone(), files }
+}
+
+/// The size of a skill file's bytes, held or stored.
+pub fn mcpx.skill_file_size(f: mcpx.SkillFile) -> u64 {
+    if f.stored { f.size } else { f.content.len() }
+}
+
 /// Checks a skill and parses its `SKILL.md` frontmatter. `root` is its directory URI (for
 /// example `skill://git-workflow`); its last segment must be the frontmatter `name`.
 pub fn mcpx.skill(root: str, files: Vec<mcpx.SkillFile>) -> mcpx.Skill fails { mcpx.SkillError } {
@@ -58,6 +87,7 @@ pub fn mcpx.skill(root: str, files: Vec<mcpx.SkillFile>) -> mcpx.Skill fails { m
     for f in files {
         mcpx.check_skill_path(f.path)?
         if !seen.insert(f.path.clone()) { fail mcpx.SkillError { message: "${root}: ${f.path} is listed twice" } }
+        if f.stored { fail mcpx.SkillError { message: "${root}: ${f.path} has no bytes; check a skill before leaving them out" } }
         total += f.content.len()
         if f.path == "SKILL.md" {
             manifest = std.text.from_utf8_slice(f.content) catch {
@@ -265,13 +295,17 @@ priv fn mcpx.textual(mime: str) -> bool {
         || mime == "application/xml" || mime == "application/toml" || mime == "image/svg+xml"
 }
 
-priv fn mcpx.skill_digest(f: mcpx.SkillFile) -> str { "sha256:${std.enc.hex_32(std.crypto.sha256(f.content))}" }
+/// A skill file's digest: `sha256:` and 64 hex digits.
+pub fn mcpx.skill_digest(f: mcpx.SkillFile) -> str {
+    if f.stored { return f.digest.clone() }
+    "sha256:${std.enc.hex_32(std.crypto.sha256(f.content))}"
+}
 
 /// A skill's `Skill` entry, as JSON text.
 pub fn mcpx.skill_entry(s: mcpx.Skill) -> str {
     let files: Vec<str> = []
     for f in s.files {
-        files.push("{\"uri\":${std.json.encode("${s.root}/${f.path}")},\"digest\":${std.json.encode(mcpx.skill_digest(f))},\"size\":${f.content.len()}}")
+        files.push("{\"uri\":${std.json.encode("${s.root}/${f.path}")},\"digest\":${std.json.encode(mcpx.skill_digest(f))},\"size\":${mcpx.skill_file_size(f)}}")
     }
     "{\"uri\":${std.json.encode(s.uri())},\"frontmatter\":${s.frontmatter},\"resources\":[${std.text.join(files, ",")}]}"
 }
@@ -284,7 +318,7 @@ priv fn mcpx.skill_resource(s: mcpx.Skill, f: mcpx.SkillFile) -> mcpx.Resource {
         name: if manifest { s.name.clone() } else { mcpx.last_segment(f.path) },
         description: if manifest { .Some(s.description.clone()) } else { .None },
         mime_type: .Some(mcpx.skill_mime_type(f)),
-        size: .Some(f.content.len()),
+        size: .Some(mcpx.skill_file_size(f)),
     }
 }
 
@@ -297,13 +331,15 @@ pub fn mcpx.skill_resources(skills: Vec<mcpx.Skill>) -> Vec<mcpx.Resource> {
     out
 }
 
-/// The contents of the skill file at `uri`, or `None` when no skill holds it.
+/// The contents of the skill file at `uri`, or `None` when no skill holds it or its bytes are
+/// stored (then the `mcpx.Resources` layer is asked).
 pub fn mcpx.read_skill_file(skills: Vec<mcpx.Skill>, uri: str) -> Option<mcpx.ResourceContents> {
     for s in skills {
         if !uri.starts_with("${s.root}/") { continue }
         let path = uri[s.root.len() + 1..uri.len()]
         for f in s.files {
             if f.path != path { continue }
+            if f.stored { return .None }
             let mime = mcpx.skill_mime_type(f)
             if mcpx.textual(mime) {
                 if (try std.text.from_utf8_slice(f.content)).ok() is .Some(text) {

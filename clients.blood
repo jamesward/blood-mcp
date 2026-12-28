@@ -1,0 +1,60 @@
+/// Who a request comes from, for per-client limits: the client key a handler sees as
+/// `mcpx.Ctx.client`, an Events check as `mcpx.EventRequest.client`, and that webhook and push
+/// subscriptions are counted by.
+///
+/// The key is the authenticated principal when there is one; else the client's IP address, when
+/// `mcpx.HttpConfig.trusted_proxies` says which `X-Forwarded-For` entry to believe; else the
+/// 2025-11-25 session; else `mcpx.ANONYMOUS_CLIENT`, which every unidentified client shares.
+namespace mcpx
+
+/// The client key of a request nothing identifies. Limits per client don't apply to it, since
+/// every such client shares it.
+pub const mcpx.ANONYMOUS_CLIENT: str = "anonymous"
+
+/// The client key for a request from `principal` (`mcpx.Principal` as JSON text, or `""`), from
+/// IP address `ip` (or `""`) and on session `session` (or `""`), in that order of preference:
+/// `<issuer>|sub|<subject>` or `<issuer>|client|<client id>`, `ip:<address>`,
+/// `session:<id>`, else `mcpx.ANONYMOUS_CLIENT`. The principal's form is also the owner of its
+/// webhook subscriptions.
+pub fn mcpx.client_key(principal: str, ip: str, session: str) -> str {
+    if !principal.is_empty() {
+        let p = (try std.json.decode<mcpx.Principal>(principal)).ok() ?? mcpx.Principal {}
+        if !p.subject.is_empty() { return "${p.issuer}|sub|${p.subject}" }
+        if !p.client_id.is_empty() { return "${p.issuer}|client|${p.client_id}" }
+    }
+    if !ip.is_empty() { return "ip:${ip}" }
+    if !session.is_empty() { return "session:${session}" }
+    mcpx.ANONYMOUS_CLIENT
+}
+
+/// Whether `client` tells one client from others: limits per client apply to it.
+pub fn mcpx.client_identified(client: str) -> bool {
+    !client.is_empty() && client != mcpx.ANONYMOUS_CLIENT
+}
+
+/// The client's IP address from `X-Forwarded-For` (every such header in `headers`, names in lower
+/// case, in order), behind `trusted_proxies` proxies that each append the address they were
+/// reached from: the entry that many from the end. `""` with no trusted proxies, when the header
+/// has fewer entries (the request didn't come through them), or when the entry isn't an address.
+pub fn mcpx.forwarded_ip(headers: Vec<(str, str)>, trusted_proxies: u64) -> str {
+    if trusted_proxies == 0 { return "" }
+    let entries: Vec<str> = []
+    for (n, v) in headers {
+        if n != "x-forwarded-for" { continue }
+        for part in v.split(",") { entries.push(part.trim()) }
+    }
+    if entries.len() < trusted_proxies { return "" }
+    let ip = entries[entries.len() - trusted_proxies].clone()
+    if mcpx.looks_like_ip(ip) { ip } else { "" }
+}
+
+/// Whether `s` could be an IPv4 or IPv6 address: 2 to 45 characters of hex digits, `.` and `:`.
+priv fn mcpx.looks_like_ip(s: str) -> bool {
+    if s.len() < 2 || s.len() > 45 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '.' || b == ':'
+        if !ok { return false }
+    }
+    true
+}

@@ -39,6 +39,15 @@ pub struct mcpx.HttpConfig {
     /// Who answers a `GET` of `path` that the program has a route for too, when its `Accept`
     /// ranks `text/event-stream` as high as anything else it lists.
     pub on_tie: mcpx.Tie = .Mcp
+    /// How many proxies in front of the server append the address they were reached from to
+    /// `X-Forwarded-For`: the client's IP address is the entry this many from the end (see
+    /// `mcpx.forwarded_ip`), and tells anonymous clients apart for the limits per client
+    /// (`mcpx.Ctx.client`). `0`, the default, ignores the header, which a client could otherwise
+    /// write to pass as anyone. Behind Heroku's router, `1`.
+    pub trusted_proxies: u64 = 0
+    /// The most `events/stream` and `subscriptions/listen` streams one identified client (see
+    /// `mcpx.client_identified`) holds open at once. Past it, a client gets `-32025`.
+    pub max_streams_per_client: u64 = 64
 }
 
 /// Who wins a tie on a route MCP shares with the program.
@@ -210,12 +219,16 @@ priv enum ConnKind {
 /// Each connection's open exchange: its stream and what it is.
 priv struct ConnTable {
     conns: Map<u64, (u64, ConnKind)> = Map.new()
+    /// The client of each connection holding a stream counted under `max_streams_per_client`.
+    counted: Map<u64, str> = Map.new()
+    /// How many such streams each client holds.
+    per_client: Map<str, u64> = Map.new()
 }
 
 /// Work for the stream runners: a handler whose messages go out on a stream.
 priv enum Job {
     /// A 2025-11-25 request on `session`, answered on its SSE stream.
-    Legacy { server: mcpx.Server, session: str, stream: u64, msg: mcpx.Incoming }
+    Legacy { server: mcpx.Server, session: str, stream: u64, msg: mcpx.Incoming, client: str }
     /// A 2026-07-28 request. Streaming, its answer goes out on its SSE stream; else it's the
     /// stream's `answer`, which a worker waits for.
     Modern { server: mcpx.Server, stream: u64, msg: mcpx.Incoming, meta: mcpx.RequestMeta, streaming: bool }
@@ -426,8 +439,8 @@ priv fn mcpx.stream_runner(jobs: std.sync.Channel<Job>, pushes: std.sync.Shared<
 
 priv fn mcpx.run_job(job: Job, pushes: std.sync.Shared<std.sync.Mutex<PushTable>>) needs { mcpx.Features } {
     match job {
-        .Legacy { server, session, stream, msg } => {
-            let reply = mcpx.handle(server, session, stream, msg)
+        .Legacy { server, session, stream, msg, client } => {
+            let reply = mcpx.handle_from(server, session, stream, msg, client)
             let _ = mcpx.Sessions.emit(stream, reply)
             mcpx.Sessions.finish(stream)
             mcpx.Sessions.end_out(stream)
@@ -676,8 +689,8 @@ priv layer McpExchange(server: mcpx.Server, config: mcpx.HttpConfig, auth: Optio
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if !mcpx.is_mcp_request(config, req) { return http.Exchange.handle(meta, mut req, body) }
-        let w = Wiring { server: server.clone(), config: config.clone(), auth: auth.clone(), conn: mcpx.conn_key(shard, meta.conn_id) }
-        mcpx.respond(w, jobs, table, mcpx.request_of(req))
+        let w = Wiring { config: config.clone(), auth: auth.clone(), conn: mcpx.conn_key(shard, meta.conn_id) }
+        mcpx.respond(server, w, jobs, table, mcpx.request_of(req))
     }
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let key = mcpx.conn_key(shard, meta.conn_id)
@@ -690,7 +703,10 @@ priv layer McpExchange(server: mcpx.Server, config: mcpx.HttpConfig, auth: Optio
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         http.Exchange.on_close(meta, reason)
         let key = mcpx.conn_key(shard, meta.conn_id)
-        let found = std.sync.Shared.with_mutex(table) { mut t => t.conns.remove(key) }
+        let found = std.sync.Shared.with_mutex(table) { mut t =>
+            mcpx.uncount(mut t, key)
+            t.conns.remove(key)
+        }
         let .Some((stream, kind)) = found else { return }
         let normal = reason is .Closed | .Shutdown
         match kind {
@@ -812,14 +828,13 @@ priv layer McpWorker(server: mcpx.Server, config: mcpx.HttpConfig, auth: Option<
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if !mcpx.is_mcp_request(config, req) { return http.WorkerHandler.handle(meta, mut req, body) }
         let r = mcpx.request_of(req)
-        let w = Wiring { server: server.clone(), config: config.clone(), auth: auth.clone(), conn: mcpx.conn_key(shard, meta.conn_id) }
-        mcpx.respond(w, jobs, table, r)
+        let w = Wiring { config: config.clone(), auth: auth.clone(), conn: mcpx.conn_key(shard, meta.conn_id) }
+        mcpx.respond(server, w, jobs, table, r)
     }
 }
 
 /// What a worker serves a request with.
 priv struct Wiring {
-    server: mcpx.Server
     config: mcpx.HttpConfig
     auth: Option<mcpx.AuthConfig>
     /// The connection's id, for `ConnTable`.
@@ -832,11 +847,35 @@ priv fn mcpx.track(table: std.sync.Shared<std.sync.Mutex<ConnTable>>, conn: u64,
 }
 
 priv fn mcpx.untrack(table: std.sync.Shared<std.sync.Mutex<ConnTable>>, conn: u64) {
-    std.sync.Shared.with_mutex(table) { mut t => let _ = t.conns.remove(conn) }
+    std.sync.Shared.with_mutex(table) { mut t =>
+        mcpx.uncount(mut t, conn)
+        let _ = t.conns.remove(conn)
+    }
 }
 
-/// Answers `req`.
-priv fn mcpx.respond(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest) -> http.Outcome needs { mcpx.Features, mcpx.Servers, mcpx.TokenVerifier } {
+/// Counts a stream on connection `conn` for `client`, unless `client` already holds `max`
+/// (identified clients only). Answers whether it was counted.
+priv fn mcpx.count_stream(table: std.sync.Shared<std.sync.Mutex<ConnTable>>, conn: u64, client: str, max: u64) -> bool {
+    if !mcpx.client_identified(client) { return true }
+    std.sync.Shared.with_mutex(table) { mut t =>
+        mcpx.uncount(mut t, conn)
+        let held = t.per_client.get(client) ?? 0
+        if held >= max { return false }
+        t.per_client.insert(client.clone(), held + 1)
+        t.counted.insert(conn, client.clone())
+        true
+    }
+}
+
+/// Stops counting the stream on connection `conn`, if one is.
+priv fn mcpx.uncount(mut t: ConnTable, conn: u64) {
+    let .Some(client) = t.counted.remove(conn) else { return }
+    let held = t.per_client.get(client) ?? 0
+    if held <= 1 { let _ = t.per_client.remove(client) } else { t.per_client.insert(client.clone(), held - 1) }
+}
+
+/// Answers `req`. `server` is the base server (`mcpx.Servers` chooses the one that answers).
+priv fn mcpx.respond(server: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest) -> http.Outcome needs { mcpx.Features, mcpx.Servers, mcpx.TokenVerifier } {
     let config = w.config
     if w.auth is .Some(a) && req.method is .Get | .Head && is_metadata_path(a, req.path) {
         return mcpx.respond_with(200, "application/json", mcpx.resource_metadata(a), "Access-Control-Allow-Origin: *\r\n")
@@ -870,7 +909,7 @@ priv fn mcpx.respond(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared
         return mcpx.respond_rpc_error(403, jsonrpc.RpcError { code: mcpx.FORBIDDEN, message: "the session belongs to another principal" }, "")
     }
     match req.method {
-        .Post => mcpx.respond_post(w, jobs, table, req, principal),
+        .Post => mcpx.respond_post(server, w, jobs, table, req, principal, mcpx.client_key(principal, mcpx.forwarded_ip(req.headers, config.trusted_proxies), req.session)),
         .Get => mcpx.respond_get(w, table, req),
         .Delete => {
             if req.session.is_empty() {
@@ -885,7 +924,7 @@ priv fn mcpx.respond(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared
     }
 }
 
-priv fn mcpx.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, principal: str) -> http.Outcome needs { mcpx.Features, mcpx.Servers } {
+priv fn mcpx.respond_post(base: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, principal: str, client: str) -> http.Outcome needs { mcpx.Features, mcpx.Servers } {
     let config = w.config
     if !(req.accept.contains("application/json") && req.accept.contains("text/event-stream")) && !req.accept.contains("*/*") {
         return mcpx.respond_rpc_error(406, jsonrpc.RpcError.invalid_request_msg("Accept must list application/json and text/event-stream"), "")
@@ -896,12 +935,12 @@ priv fn mcpx.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.S
     let msg = mcpx.parse(req.body) catch {
         e => return mcpx.respond_rpc_error(400, e, ""),
     }
-    let found = try mcpx.Servers.server(w.server, mcpx.ServerRequest { path: req.path.clone(), query: req.query.clone(), headers: req.headers.clone() })
+    let found = try mcpx.Servers.server(base, mcpx.ServerRequest { path: req.path.clone(), query: req.query.clone(), headers: req.headers.clone() })
     let server = match found {
         .Ok(s) => s,
         .Err(e) => return mcpx.respond_with(e.status, "application/json", mcpx.error_response(if msg.id.is_empty() { "null" } else { msg.id.clone() }, jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_REQUEST, message: e.message.clone() }), e.headers),
     }
-    if mcpx.is_modern(msg, req.protocol) { return respond_modern(server, w.conn, jobs, table, req, msg, principal) }
+    if mcpx.is_modern(msg, req.protocol) { return respond_modern(move server, config, w.conn, jobs, table, req, msg, principal, client) }
     if !req.protocol.is_empty() && !mcpx.supports_version(req.protocol) {
         return mcpx.respond_rpc_error(400, jsonrpc.RpcError.invalid_request_msg("unsupported MCP-Protocol-Version: ${req.protocol}"), "")
     }
@@ -910,7 +949,7 @@ priv fn mcpx.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.S
         mcpx.Sessions.open(session, config.sessions)
         if !principal.is_empty() { mcpx.Sessions.set_principal(session, 0, principal) }
         let _ = mcpx.Sessions.set_agent(session, "", mcpx.header_of(req, "user-agent") ?? "")
-        let reply = mcpx.handle(server, session, 0, msg)
+        let reply = mcpx.handle_from(server, session, 0, msg, client)
         // A failed initialize starts no session: it would hold a place under `max_sessions`.
         if mcpx.is_error_reply(reply) {
             let _ = mcpx.Sessions.close(session)
@@ -925,11 +964,11 @@ priv fn mcpx.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.S
         return mcpx.respond_rpc_error(404, jsonrpc.RpcError.invalid_request_msg("unknown session"), "")
     }
     if !(msg.kind is .Request) {
-        let _ = mcpx.handle(server, req.session, 0, msg)
+        let _ = mcpx.handle_from(server, req.session, 0, msg, client)
         return mcpx.respond_with(202, "", "", "")
     }
     if !mcpx.streams_messages(msg.method) {
-        let reply = mcpx.handle(server, req.session, 0, msg)
+        let reply = mcpx.handle_from(server, req.session, 0, msg, client)
         return mcpx.respond_with(200, "application/json", reply, "")
     }
     // An SSE stream: prime it, and let a runner run the handler, which sends what it needs to,
@@ -937,7 +976,7 @@ priv fn mcpx.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.S
     let stream = mcpx.Sessions.open_stream(req.session, .Sse)
     let _ = mcpx.Sessions.send_raw(stream, "id: ${mcpx.event_id(stream, 0)}\nretry: ${config.retry_ms}\ndata: \n\n")
     mcpx.track(table, w.conn, stream, .Legacy)
-    let _ = jobs.send(Job.Legacy { server: server.clone(), session: req.session.clone(), stream, msg: msg.clone() })
+    let _ = jobs.send(Job.Legacy { server: move server, session: req.session.clone(), stream, msg: msg.clone(), client: client.clone() })
     mcpx.respond_stream(stream)
 }
 

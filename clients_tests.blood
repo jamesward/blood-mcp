@@ -1,0 +1,147 @@
+namespace mcpx
+
+test "clients: the key is the principal, else the IP address, else the session" {
+    let p = std.json.encode(mcpx.Principal { subject: "alice", issuer: "https://as" })
+    assert mcpx.client_key(p, "203.0.113.1", "s1") == "https://as|sub|alice"
+    let c = std.json.encode(mcpx.Principal { client_id: "bot", issuer: "https://as" })
+    assert mcpx.client_key(c, "", "") == "https://as|client|bot"
+    // A principal that names no one doesn't identify the client.
+    assert mcpx.client_key(std.json.encode(mcpx.Principal {}), "203.0.113.1", "s1") == "ip:203.0.113.1"
+    assert mcpx.client_key("", "203.0.113.1", "s1") == "ip:203.0.113.1"
+    assert mcpx.client_key("", "", "s1") == "session:s1"
+    assert mcpx.client_key("", "", "") == mcpx.ANONYMOUS_CLIENT
+    assert !mcpx.client_identified(mcpx.ANONYMOUS_CLIENT)
+    assert mcpx.client_identified("ip:203.0.113.1")
+    // The authenticated key is the owner of the principal's webhook subscriptions.
+    assert mcpx.webhook_owner(mcpx.WebhookConfig {}, mcpx.WebhookCaller { principal: p.clone() })? == mcpx.client_key(p, "", "")
+}
+
+test "clients: X-Forwarded-For counts only behind trusted proxies, from the end" {
+    let one: Vec<(str, str)> = [("x-forwarded-for", "198.51.100.7, 203.0.113.1")]
+    assert mcpx.forwarded_ip(one, 0) == ""
+    assert mcpx.forwarded_ip(one, 1) == "203.0.113.1"
+    assert mcpx.forwarded_ip(one, 2) == "198.51.100.7"
+    // Fewer entries than proxies: the request didn't come through them.
+    assert mcpx.forwarded_ip(one, 3) == ""
+    // Repeated headers are one list, in order.
+    let two: Vec<(str, str)> = [("x-forwarded-for", "198.51.100.7"), ("accept", "*/*"), ("x-forwarded-for", "2001:db8::1")]
+    assert mcpx.forwarded_ip(two, 1) == "2001:db8::1"
+    assert mcpx.forwarded_ip(two, 2) == "198.51.100.7"
+    let junk: Vec<(str, str)> = [("x-forwarded-for", "<script>, unknown")]
+    assert mcpx.forwarded_ip(junk, 1) == ""
+    assert mcpx.forwarded_ip(junk, 2) == ""
+    let none: Vec<(str, str)> = []
+    assert mcpx.forwarded_ip(none, 1) == ""
+}
+
+/// A tool that answers who called it, and on which endpoint.
+priv layer ClientTools: mcpx.Tools {
+    fn list() -> Vec<mcpx.Tool> { [mcpx.Tool { name: "whoami" }] }
+    fn call(ctx: mcpx.Ctx, _name: str, _args: std.json.Value) -> mcpx.CallToolResult fails { mcpx.ToolError, jsonrpc.RpcError } {
+        mcpx.CallToolResult { content: [mcpx.text("client=${ctx.client} endpoint=${ctx.endpoint}")] }
+    }
+}
+
+/// An event type whose events say who subscribed.
+priv layer ClientEvents: mcpx.Events {
+    fn list() -> Vec<mcpx.EventType> { [mcpx.EventType { name: "who", check_ms: 3_600_000 }] }
+    fn validate(_name: str, _arguments: std.json.Value) fails { mcpx.EventError } {}
+    fn check(req: mcpx.EventRequest) -> mcpx.EventBatch fails { mcpx.EventError } {
+        if req.cursor.is_none() { return mcpx.EventBatch { cursor: .Some("0") } }
+        mcpx.EventBatch { events: [mcpx.EventEmit { data: "{\"client\":${std.json.encode(req.client)}}" }], cursor: .Some("1") }
+    }
+}
+
+priv bundle ClientFeatures = { ClientTools, ClientEvents, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Webhooks.None, mcpx.Sessions.Memory }
+
+/// A 2026-07-28 request for `method` with `params` (members, each followed by a comma) and
+/// extra header lines `headers`.
+priv fn who_request(method: str, name: str, params: str, headers: str) -> str {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"${method}\",\"params\":{${params}${EV_META}}}"
+    "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: ${method}\r\nMcp-Name: ${name}\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+test "clients: tools and Events checks see the client: its IP behind a trusted proxy, else its session" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ClientFeatures } {
+        let behind = mcpx.HttpConfig { workers: 4, trusted_proxies: 1 }
+        let (modern, legacy, poll) = with_config(behind) { port =>
+            let modern = exchange(port, who_request("tools/call", "whoami", "\"name\":\"whoami\",", "X-Forwarded-For: 10.0.0.1, 203.0.113.9\r\n"))
+            let init = post(port, "${ACCEPT_BOTH}X-Forwarded-For: 203.0.113.9\r\n", INIT)
+            let legacy = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${session_of(init)}\r\nX-Forwarded-For: 203.0.113.9\r\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\"}}")
+            let poll = exchange(port, who_request("events/poll", "who", "\"name\":\"who\",\"cursor\":\"0\",", "X-Forwarded-For: 203.0.113.9\r\n"))
+            (modern, legacy, poll)
+        }?
+        assert modern.body.contains("client=ip:203.0.113.9 endpoint=")
+        assert legacy.body.contains("client=ip:203.0.113.9 endpoint=")
+        assert poll.body.contains("\"data\":{\"client\":\"ip:203.0.113.9\"}")
+        // Without a trusted proxy the header is the client's to write, so it's ignored.
+        let (spoofed, session, by_session) = with_config(mcpx.HttpConfig { workers: 4 }) { port =>
+            let spoofed = exchange(port, who_request("tools/call", "whoami", "\"name\":\"whoami\",", "X-Forwarded-For: 203.0.113.9\r\n"))
+            let init = post(port, "${ACCEPT_BOTH}X-Forwarded-For: 203.0.113.9\r\n", INIT)
+            let by_session = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${session_of(init)}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\"}}")
+            (spoofed, session_of(init), by_session)
+        }?
+        assert spoofed.body.contains("client=anonymous endpoint=")
+        assert by_session.body.contains("client=session:${session} endpoint=")
+    }
+}
+
+test "clients: a handler sees its server's endpoint" {
+    provide { std.sys.Host, ClientFeatures } {
+        let server = mcpx.Server { info: mcp.Implementation { name: "t", version: "1" }, endpoint: "acme/tools@main" }
+        let reply = mcpx.handle(server, "", 0, mcpx.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\"}}")?)
+        assert reply.contains("client=anonymous endpoint=acme/tools@main")
+    }
+}
+
+/// Opens an `events/stream` on `port` from `ip` (none when `""`) and reads until it's confirmed,
+/// or until the server answered and closed. Answers the connection (`-1` when it failed) and
+/// what arrived.
+priv fn open_who_stream(port: u16, ip: str) -> (i32, str) needs { std.sys.Net } {
+    let headers = if ip.is_empty() { "" } else { "X-Forwarded-For: ${ip}\r\n" }
+    let raw = open_raw(port)
+    if raw < 0 { return (raw, "") }
+    let fd = std.os.from_raw(raw)
+    let got = try {
+        std.sys.Net.send(fd, std.bytes.of_str(who_request("events/stream", "who", "\"name\":\"who\",", headers)).view_of())?
+        let out = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Net.recv_upto(fd, mut out, 65536)?
+            let text = std.text.from_utf8_lossy(out.view_of())
+            if n == 0 || text.contains("notifications/events/active") { break text }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    (raw, got.ok() ?? "")
+}
+
+test "clients: past max_streams_per_client a client's next stream is -32025; others, and anonymous ones, aren't" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ClientFeatures } {
+        let config = mcpx.HttpConfig { workers: 4, trusted_proxies: 1, max_streams_per_client: 1 }
+        let (first, refused, other, anon_a, anon_b, after) = with_config(config) { port =>
+            let (a, first) = open_who_stream(port, "203.0.113.1")
+            let (b, refused) = open_who_stream(port, "203.0.113.1")
+            close_raw(b)
+            let (c, other) = open_who_stream(port, "203.0.113.2")
+            close_raw(c)
+            let (d, anon_a) = open_who_stream(port, "")
+            let (e, anon_b) = open_who_stream(port, "")
+            close_raw(d)
+            close_raw(e)
+            // Once its stream closes, the client may open another.
+            close_raw(a)
+            std.sys.Clock.sleep(std.time.millis(300))
+            let (f, after) = open_who_stream(port, "203.0.113.1")
+            close_raw(f)
+            (first, refused, other, anon_a, anon_b, after)
+        }?
+        assert first.contains("notifications/events/active")
+        assert refused.contains("\"code\":-32025")
+        assert refused.contains("\"limit\":\"streamsPerClient\",\"max\":1")
+        assert !refused.contains("notifications/events/active")
+        assert other.contains("notifications/events/active")
+        assert anon_a.contains("notifications/events/active")
+        assert anon_b.contains("notifications/events/active")
+        assert after.contains("notifications/events/active")
+    }
+}

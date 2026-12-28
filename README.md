@@ -203,6 +203,8 @@ On 2026-07-28:
 | `more_paths` | `[]` | More endpoint paths or patterns (see [Many endpoints](#many-endpoints-from-one-process)). |
 | `on_tie` | `.Mcp` | Who answers a `GET` of `path` that the site has a route for too, when its `Accept` ranks `text/event-stream` as high as anything else (see [Mounting](#mounting-in-a-sites-own-routes)). |
 | `sessions` | `SessionLimits {}` | How many 2025-11-25 sessions there may be, what each holds, and how long they and their streams last (below). |
+| `trusted_proxies` | `0` | How many proxies in front of the server append to `X-Forwarded-For`. The client's IP address is the entry this many from the end, and tells anonymous clients apart (see [Who the client is](#who-the-client-is)). `0` ignores the header, which a client could otherwise write to pass as anyone. Behind Heroku's router, `1`. |
+| `max_streams_per_client` | `64` | `events/stream` and `subscriptions/listen` streams one identified client holds open at once. Past it, a stream request gets `-32025` (`ResourceExhausted`, limit `streamsPerClient`). |
 
 `sessions` bounds the memory that clients can make the server hold. `0` turns a limit off.
 
@@ -220,6 +222,23 @@ mcpx.serve_http(server, config, listener)
 ```
 
 A client's responses to the server's requests are kept only while the server waits for them.
+
+### Who the client is
+
+Each request has a client key, for limits per client: `ctx.client` in a handler, and
+`EventRequest.client` in an Events check (`mcpx.client_key` makes it). It is, in this order:
+
+- the authenticated principal: `<issuer>|sub|<subject>`, or `<issuer>|client|<client id>`;
+- the client's IP address, `ip:<address>`, when `trusted_proxies` says which `X-Forwarded-For`
+  entry to believe;
+- the 2025-11-25 session, `session:<id>`;
+- else `mcpx.ANONYMOUS_CLIENT` (`"anonymous"`), which every client nothing identifies shares.
+
+pkg/http doesn't tell a handler the address a connection came from, so without a trusted proxy
+an anonymous 2026-07-28 client is `"anonymous"`. Limits per client (`max_streams_per_client`,
+`WebhookConfig.max_per_client`) don't apply to that shared key; `mcpx.client_identified(key)`
+says whether one does. A tool that limits its own callers can key a `ratelimit.KeyedLimiter` on
+`ctx.client` the same way.
 
 `listen_local` binds `127.0.0.1` only. A request whose `Host` or `Origin` names a host not in
 `allowed_hosts` gets `403`, which protects a local server from DNS rebinding.
@@ -306,7 +325,10 @@ priv layer Teams: mcpx.Servers {
 - An `mcpx.Refusal` is answered with its HTTP status and a JSON-RPC error.
 - Only the server varies (its info, instructions, skills and settings). The feature layers and
   the sessions are shared by every endpoint, so a 2025-11-25 session opened at one path is
-  accepted at another.
+  accepted at another. Set `endpoint` on the server to tell the layers which one answers:
+  handlers see it as `ctx.endpoint`.
+- The server is a value, and `server` makes one per message: keep large parts, such as skills'
+  bytes, out of it (see [Skills](#skills)).
 
 ## While a request runs
 
@@ -474,6 +496,15 @@ The server then declares the extension with `directoryRead: true`, lists every s
 answers `skills/list`, `skills/get` and `resources/directory/read`. Entries carry each file's
 SHA-256 digest and size. This works on both revisions.
 
+A server is copied for the requests it answers, its skills' bytes included. A program with many
+or large skills, or one that chooses a server per request (`mcpx.Servers`), can keep the bytes
+itself: `skill.without_contents()` is the skill with each file's path, size and digest but not
+its bytes (`SkillFile.stored`). A server holding those lists and describes the skills as
+before, and asks its `mcpx.Resources` layer to `read` a file's URI; that layer can find the
+skills it kept by `ctx.endpoint` and answer with `mcpx.read_skill_file(kept, uri)`. With 16
+skills of 1 MiB chosen per request, a test server answering 16 clients at once peaked at
+311 MiB with the bytes in the server, and at 27 MiB without them.
+
 ## MCP Apps
 
 MCP Apps (`io.modelcontextprotocol/ui`, SEP-1865) lets a host render a tool's results in an
@@ -601,8 +632,12 @@ let config = mcpx.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
   `suspend_min_attempts` (100) POSTs in `suspend_window_ms` (an hour) is suspended; one POST
   probes it every `probe_after_ms`, and a refresh resumes it. A subscription the check function
   ends gets a `terminated` envelope.
-- **Limits.** `max_subscriptions` in all and `max_per_url` per owner and URL, past which
-  `events/subscribe` is `ResourceExhausted` (`-32025`).
+- **Limits.** `max_subscriptions` (10,000) in all, `max_per_url` (100) per client and URL, and
+  `max_per_client` (1,000) per identified client, past which `events/subscribe` is
+  `ResourceExhausted` (`-32025`). The client is the caller's principal, else its IP address
+  behind `HttpConfig.trusted_proxies`, else its session (see
+  [Who the client is](#who-the-client-is)). Anonymous callers nothing identifies share one
+  client, which `max_per_client` doesn't limit.
 - `mcpx.Webhooks.list()` describes the live subscriptions without their callback URLs or
   secrets, for a health page. Their arguments are there to group by; whether to show them is
   the program's call.
@@ -878,10 +913,11 @@ blood check && blood lint
 | `dispatch_tests.blood` | Parsing, every method, errors, logging levels, progress, a server-to-client request round trip |
 | `modern_tests.blood` | 2026-07-28: era detection, `_meta`, discovery, caching hints, multi-round input, signed state, headers, `subscriptions/listen`, tasks |
 | `derive_tools_tests.blood` | `@derive(mcpx.ToolService)`: schemas, argument decoding, results, failures, `mcpx.Ctx` |
-| `skills_tests.blood` | Frontmatter parsing, skill checks, digests, directory reads, `read_assets`, `load_skills`, embedding (`assets.blood` is current) |
+| `skills_tests.blood` | Frontmatter parsing, skill checks, digests, directory reads, `read_assets`, `load_skills`, embedding (`assets.blood` is current), skills without their contents (read through `mcpx.Resources` by `ctx.endpoint`, and what a request copies) |
+| `clients_tests.blood` | Client keys: principal, `X-Forwarded-For` behind `trusted_proxies`, session; `ctx.client` and `EventRequest.client` over HTTP; `max_streams_per_client` |
 | `auth_tests.blood` | Server authorization: the metadata document, challenges, scopes, audiences, sessions bound to their principal |
 | `events_tests.blood`, `event_buffer_tests.blood` | Events: listing, poll, push streams, heartbeats, errors, the event buffer |
-| `webhook_tests.blood` | Webhook delivery: secrets, URLs, signatures (Standard Webhooks' vector), TTLs, verification, retries, refresh, unsubscribe, termination |
+| `webhook_tests.blood` | Webhook delivery: secrets, URLs, signatures (Standard Webhooks' vector), TTLs, verification, retries, refresh, unsubscribe, termination, limits per client and URL |
 | `events_compat_tests.blood` | `KnownClients`: ChatGPT's dialect on 2025 sessions, `capabilities.events`, `eventId` webhook-ids, optional `Mcp-Name` |
 | `client_events_tests.blood` | The Events client against this server |
 | `events_interop_tests.blood` | AI SDK, TanStack AI, Mastra and the Python SDK's Events client, over webhooks (Docker) |

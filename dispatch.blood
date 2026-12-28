@@ -30,6 +30,10 @@ pub struct mcpx.Server {
     /// SEP-3415 for every client, or the workarounds the known clients need (see
     /// `mcpx.EventsCompatibility`).
     pub events_compatibility: mcpx.EventsCompatibility = .Spec
+    /// Names what this server answers for, for its layers: handlers see it as `ctx.endpoint`. An
+    /// `mcpx.Servers` layer that serves many endpoints sets it (to a repository, say), so that
+    /// its `mcpx.Resources.read` can find the bytes of a stored skill file.
+    pub endpoint: str = ""
 }
 
 /// Everything a server needs while it answers.
@@ -38,6 +42,12 @@ pub bundle mcpx.Features = { mcpx.Tools, mcpx.Resources, mcpx.Prompts, mcpx.Comp
 /// Answers `msg` for `session`, sending any messages the handler makes on `stream`. Returns the
 /// response as JSON text, or `""` when `msg` needs none (a notification or a response).
 pub fn mcpx.handle(server: mcpx.Server, session: str, stream: u64, msg: mcpx.Incoming) -> str needs { mcpx.Features } {
+    mcpx.handle_from(server, session, stream, msg, "")
+}
+
+/// `handle` for a request from `client` (see `mcpx.client_key`); `""` takes the session's
+/// principal, else the session.
+pub fn mcpx.handle_from(server: mcpx.Server, session: str, stream: u64, msg: mcpx.Incoming, client: str) -> str needs { mcpx.Features } {
     match msg.kind {
         .Response => {
             mcpx.Sessions.deliver(session, msg.id, msg.text)
@@ -48,7 +58,8 @@ pub fn mcpx.handle(server: mcpx.Server, session: str, stream: u64, msg: mcpx.Inc
             ""
         },
         .Request => {
-            let ctx = mcpx.Ctx { session: session.clone(), stream, request_id: msg.id.clone(), progress_token: mcpx.progress_token(msg.params) }
+            let who = if client.is_empty() { mcpx.client_key(mcpx.Sessions.principal(session, stream), "", session) } else { client.clone() }
+            let ctx = mcpx.Ctx { session: session.clone(), stream, request_id: msg.id.clone(), progress_token: mcpx.progress_token(msg.params), client: who, endpoint: server.endpoint.clone() }
             let result = try mcpx.answer(server, ctx, msg.method, msg.params)
             // The client doesn't want the response to a request it cancelled.
             if mcpx.Sessions.is_cancelled(session, msg.id) {
@@ -213,7 +224,7 @@ priv fn mcpx.session_chatgpt(server: mcpx.Server, ctx: mcpx.Ctx) -> bool needs {
 /// The webhook caller of a 2025 session's request.
 priv fn mcpx.session_caller(server: mcpx.Server, ctx: mcpx.Ctx) -> mcpx.WebhookCaller needs { mcpx.Sessions } {
     let c = mcpx.session_events_client(ctx.session)
-    mcpx.WebhookCaller { principal: mcpx.Sessions.principal(ctx.session, ctx.stream), chatgpt: mcpx.chatgpt_dialect(server, c), event_ids: mcpx.webhook_event_ids(server, c) }
+    mcpx.WebhookCaller { principal: mcpx.Sessions.principal(ctx.session, ctx.stream), chatgpt: mcpx.chatgpt_dialect(server, c), event_ids: mcpx.webhook_event_ids(server, c), client: ctx.client.clone() }
 }
 
 priv fn mcpx.initialize(server: mcpx.Server, ctx: mcpx.Ctx, params: std.json.Value) -> str needs { mcpx.Features } fails { jsonrpc.RpcError } {

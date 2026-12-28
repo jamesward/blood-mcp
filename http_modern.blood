@@ -3,7 +3,7 @@
 namespace mcpx
 
 /// Answers a 2026-07-28 POST.
-priv fn mcpx.respond_modern(server: mcpx.Server, conn: u64, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, msg: mcpx.Incoming, principal: str) -> http.Outcome needs { mcpx.Features } {
+priv fn mcpx.respond_modern(move server: mcpx.Server, config: mcpx.HttpConfig, conn: u64, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, msg: mcpx.Incoming, principal: str, client: str) -> http.Outcome needs { mcpx.Features } {
     if msg.kind is .Response {
         return respond_rpc_error(400, jsonrpc.RpcError.invalid_request_msg("a 2026-07-28 client sends no responses"), "")
     }
@@ -14,7 +14,7 @@ priv fn mcpx.respond_modern(server: mcpx.Server, conn: u64, jobs: std.sync.Sink<
     }
     let checked = try mcpx.check_modern(req, msg, server.events_compatibility is .KnownClients)
     let meta = match checked {
-        .Ok(m) => mcpx.RequestMeta { version: m.version.clone(), capabilities: m.capabilities.clone(), log_level: m.log_level.clone(), client_name: m.client_name.clone(), user_agent: header_of(req, "user-agent") ?? "" },
+        .Ok(m) => mcpx.RequestMeta { version: m.version.clone(), capabilities: m.capabilities.clone(), log_level: m.log_level.clone(), client_name: m.client_name.clone(), user_agent: header_of(req, "user-agent") ?? "", client: client.clone() },
         .Err(e) => return respond_with(if e.code == jsonrpc.ERR_METHOD_NOT_FOUND { 404 } else { 400 }, "application/json", mcpx.error_response(msg.id, e), ""),
     }
     if msg.method == "subscriptions/listen" {
@@ -24,16 +24,16 @@ priv fn mcpx.respond_modern(server: mcpx.Server, conn: u64, jobs: std.sync.Sink<
         if asked.get_view("taskIds").is_some() && !declared {
             return respond_with(400, "application/json", mcpx.error_response(msg.id, mcpx.tasks_required()), "")
         }
-        return listen(server, conn, table, msg)
+        return listen(server, config, conn, table, msg, client)
     }
     if msg.method == "events/stream" {
-        return stream_events(server, conn, jobs, table, msg, principal)
+        return stream_events(server, config, conn, jobs, table, msg, principal, client)
     }
     if streams_messages(msg.method) && (!mcpx.progress_token(msg.params).is_empty() || !meta.log_level.is_empty()) {
         let stream = mcpx.Sessions.open_stream("", .Events)
         if !principal.is_empty() { mcpx.Sessions.set_principal("", stream, principal) }
         track(table, conn, stream, .Modern)
-        let _ = jobs.send(Job.Modern { server: server.clone(), stream, msg: msg.clone(), meta, streaming: true })
+        let _ = jobs.send(Job.Modern { server: move server, stream, msg: msg.clone(), meta, streaming: true })
         return respond_stream(stream)
     }
     // A `.Reply` sink lets a task-augmented call answer early with its `CreateTaskResult`, so
@@ -42,7 +42,7 @@ priv fn mcpx.respond_modern(server: mcpx.Server, conn: u64, jobs: std.sync.Sink<
     if !principal.is_empty() { mcpx.Sessions.set_principal("", stream, principal) }
     track(table, conn, stream, .Waiting)
     if msg.method == "tools/call" && (server.tasks || !server.deferred_task_tools.is_empty()) {
-        let _ = jobs.send(Job.Modern { server: server.clone(), stream, msg: msg.clone(), meta, streaming: false })
+        let _ = jobs.send(Job.Modern { server: move server, stream, msg: msg.clone(), meta, streaming: false })
         let answer = loop {
             if mcpx.Sessions.answer(stream) is .Some(a) { break Option<mcpx.Answer>.Some(a) }
             // Closing the connection cancels the request: the handler sees it, and stops.
@@ -169,7 +169,8 @@ priv fn mcpx.check_param_headers(req: HttpRequest, tool: str, args: std.json.Val
 }
 
 /// Opens a `subscriptions/listen` stream, open until the client goes away.
-priv fn mcpx.listen(server: mcpx.Server, conn: u64, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, msg: mcpx.Incoming) -> http.Outcome needs { mcpx.Features } {
+priv fn mcpx.listen(server: mcpx.Server, config: mcpx.HttpConfig, conn: u64, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, msg: mcpx.Incoming, client: str) -> http.Outcome needs { mcpx.Features } {
+    if !count_stream(table, conn, client, config.max_streams_per_client) { return mcpx.respond_streams_exhausted(config, msg) }
     let asked = msg.params.get_view("notifications") ?? std.json.Value.Null
     let caps = std.json.Value.parse(mcpx.capabilities(server)) ?? std.json.Value.Null
     let filter = mcpx.agreed_filter(server, asked, caps)
@@ -238,17 +239,27 @@ pub fn mcpx.names_event(method: str) -> bool {
 /// Opens an `events/stream` push subscription, which a runner follows until the client goes
 /// away or the subscription ends. An invalid subscription is answered at once with its JSON-RPC
 /// error.
-priv fn mcpx.stream_events(server: mcpx.Server, conn: u64, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, msg: mcpx.Incoming, principal: str) -> http.Outcome needs { mcpx.Features } {
+priv fn mcpx.stream_events(server: mcpx.Server, config: mcpx.HttpConfig, conn: u64, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, msg: mcpx.Incoming, principal: str, client: str) -> http.Outcome needs { mcpx.Features } {
     if mcpx.Events.list().is_empty() {
         return respond_with(404, "application/json", mcpx.error_response(msg.id, jsonrpc.RpcError.method_not_found_name("events/stream")), "")
     }
-    let opened = try mcpx.open_push(msg.params, principal, server.event_heartbeat_ms)
+    if !count_stream(table, conn, client, config.max_streams_per_client) { return mcpx.respond_streams_exhausted(config, msg) }
+    let opened = try mcpx.open_push_as(msg.params, principal, client, server.event_heartbeat_ms)
     let start = match opened {
         .Ok(s) => s,
-        .Err(e) => return respond_with(mcpx.status_for(e.code), "application/json", mcpx.error_response(msg.id, e), ""),
+        .Err(e) => {
+            untrack(table, conn)
+            return respond_with(mcpx.status_for(e.code), "application/json", mcpx.error_response(msg.id, e), "")
+        },
     }
     let stream = mcpx.Sessions.open_stream("", .Events)
     track(table, conn, stream, .Modern)
     let _ = jobs.send(Job.Push { start, id: msg.id.clone(), principal: principal.clone(), stream })
     respond_stream(stream)
+}
+
+/// The answer to a stream past `config.max_streams_per_client`: `-32025`.
+priv fn mcpx.respond_streams_exhausted(config: mcpx.HttpConfig, msg: mcpx.Incoming) -> http.Outcome {
+    let e = mcpx.EventError.ResourceExhausted { limit: "streamsPerClient", max: config.max_streams_per_client }.rpc()
+    respond_with(mcpx.status_for(e.code), "application/json", mcpx.error_response(msg.id, e), "")
 }

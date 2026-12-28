@@ -287,3 +287,37 @@ test "webhooks: a subscription the event type refuses ends with a terminated env
         assert mcpx.Webhooks.list().is_empty()
     }
 }
+
+/// Subscribes `client` to `clock.tick` every `every_ms`, delivered to `url`: `""` when granted,
+/// else the limit it ran into (or the error).
+priv fn subscribe_as(client: str, url: str, every_ms: u64) -> str needs { mcpx.Webhooks } {
+    let params = std.json.Value.parse("{${subscribe_params(url, every_ms, "")}\"ttlMs\":60000}") ?? std.json.Value.Null
+    match try mcpx.Webhooks.subscribe(params, mcpx.WebhookCaller { client: client.clone() }) {
+        .Ok(_) => "",
+        .Err(e) => {
+            if e.code != mcpx.RESOURCE_EXHAUSTED { return e.message.clone() }
+            let data = std.json.Value.parse(e.data ?? "{}") ?? std.json.Value.Null
+            (data.get_view("limit") ?? std.json.Value.Null).as_str() ?? ""
+        },
+    }
+}
+
+test "webhooks: anonymous subscriptions are limited per client, not shared by all" {
+    let config = mcpx.WebhookConfig { anonymous: true, allow_http: true, allow_private: true, pre_verified: ["http://127.0.0.1:9/"], max_per_url: 1, max_per_client: 2 }
+    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(config), std.Log.Null } {
+        let a = "ip:203.0.113.1"
+        let b = "ip:203.0.113.2"
+        assert subscribe_as(a, "http://127.0.0.1:9/x", 100) == ""
+        // One per URL for each client: another client's subscription to it doesn't count.
+        assert subscribe_as(a, "http://127.0.0.1:9/x", 200) == "subscriptionsPerUrl"
+        assert subscribe_as(b, "http://127.0.0.1:9/x", 200) == ""
+        assert subscribe_as(a, "http://127.0.0.1:9/y", 100) == ""
+        // Two for each client, across URLs.
+        assert subscribe_as(a, "http://127.0.0.1:9/z", 100) == "subscriptionsPerClient"
+        assert subscribe_as(b, "http://127.0.0.1:9/z", 100) == ""
+        // Callers nothing identifies share one client: the limit per client doesn't apply to it.
+        for i in 0..3 { assert subscribe_as(mcpx.ANONYMOUS_CLIENT, "http://127.0.0.1:9/anon${i}", 100) == "" }
+        assert subscribe_as("", "http://127.0.0.1:9/anon0", 200) == "subscriptionsPerUrl"
+        assert mcpx.Webhooks.list().len() == 7
+    }
+}

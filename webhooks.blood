@@ -34,9 +34,15 @@ pub struct mcpx.WebhookConfig {
     pub secret_grace_ms: u64 = 300_000
     /// Callback URL prefixes that need no verification handshake.
     pub pre_verified: Vec<str> = []
-    /// The most subscriptions the server holds, and the most one owner holds for one URL.
+    /// The most subscriptions the server holds, and the most one client (see
+    /// `mcpx.WebhookCaller.client`) holds for one URL.
     pub max_subscriptions: u64 = 10_000
     pub max_per_url: u64 = 100
+    /// The most subscriptions one identified client holds, across URLs. Anonymous callers are
+    /// told apart by IP address only behind `mcpx.HttpConfig.trusted_proxies`; those nothing
+    /// identifies share `mcpx.ANONYMOUS_CLIENT`, which only `max_subscriptions` and `max_per_url`
+    /// bound.
+    pub max_per_client: u64 = 1_000
     /// The most verification POSTs to one host in a minute.
     pub verifications_per_host: u64 = 10
     /// Suspension: a subscription whose endpoint failed at least `suspend_failure_pct` percent
@@ -62,6 +68,9 @@ pub struct mcpx.WebhookCaller {
     pub chatgpt: bool = false
     /// Its event deliveries carry the `eventId` as their `webhook-id`.
     pub event_ids: bool = false
+    /// Who it is, for the limits per client (see `mcpx.client_key`). `""` is its owner: its
+    /// principal, or `mcpx.ANONYMOUS_CLIENT`.
+    pub client: str = ""
 }
 
 /// What `/health`-style monitoring may show of a subscription: no callback URL or secret. Its
@@ -129,6 +138,8 @@ priv struct Hook {
     id: str
     owner: str
     principal: str
+    /// Who subscribed it, for the limits per client.
+    client: str = "anonymous"
     url: str
     name: str
     arguments: std.json.Value
@@ -175,7 +186,7 @@ priv struct HookState {
 
 /// A piece of work a worker took.
 priv enum HookJob {
-    Check { id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, position: Option<str> }
+    Check { id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, client: str, position: Option<str> }
     Post { id: str, generation: u64, url: str, secrets: Vec<Vec<u8>>, message: Outgoing }
 }
 
@@ -236,7 +247,7 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
         let job = mcpx.take_job(config, state)
         let .Some(j) = job else { return false }
         match j {
-            .Check { id, generation, name, arguments, principal, position } => mcpx.run_check(config, state, id, generation, name, arguments, principal, position),
+            .Check { id, generation, name, arguments, principal, client, position } => mcpx.run_check(config, state, id, generation, name, arguments, principal, client, position),
             .Post { id, generation, url, secrets, message } => mcpx.run_post(config, state, id, generation, url, secrets, message),
         }
         true
@@ -276,6 +287,7 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
         let now = mcpx.wall_ms()
         let refresh_before = now + mcpx.granted_ttl(config, params)
         let anonymous = caller.principal.is_empty()
+        let client = if caller.client.is_empty() { owner.clone() } else { caller.client.clone() }
 
         // A live subscription: refresh it.
         let existing = std.sync.Shared.with_mutex(state) { mut s =>
@@ -317,10 +329,15 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
         let over = std.sync.Shared.with_mutex(state) { mut s =>
             if s.hooks.len() >= config.max_subscriptions { return Option<jsonrpc.RpcError>.Some(mcpx.EventError.ResourceExhausted { limit: "subscriptions", max: config.max_subscriptions }.rpc()) }
             let same = 0u64
+            let theirs = 0u64
             for k in s.hooks.keys_view() {
-                if s.hooks.get_view(k) is .Some(h) && h.owner == owner && h.url == url { same += 1 }
+                if s.hooks.get_view(k) is .Some(h) && h.client == client {
+                    theirs += 1
+                    if h.url == url { same += 1 }
+                }
             }
             if same >= config.max_per_url { return Option<jsonrpc.RpcError>.Some(mcpx.EventError.ResourceExhausted { limit: "subscriptionsPerUrl", max: config.max_per_url }.rpc()) }
+            if mcpx.client_identified(client) && theirs >= config.max_per_client { return Option<jsonrpc.RpcError>.Some(mcpx.EventError.ResourceExhausted { limit: "subscriptionsPerClient", max: config.max_per_client }.rpc()) }
             Option<jsonrpc.RpcError>.None
         }
         if over is .Some(e) { fail e }
@@ -335,7 +352,7 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
                 std.sync.Shared.with_mutex(state) { mut s => s.verified.insert(key.clone(), until) }
             }
         }
-        let first = try mcpx.read_events(mcpx.EventRequest { name: sub.name.clone(), arguments: sub.arguments.clone(), cursor: sub.cursor.clone(), max_age_ms: sub.max_age_ms, principal: caller.principal.clone() })
+        let first = try mcpx.read_events(mcpx.EventRequest { name: sub.name.clone(), arguments: sub.arguments.clone(), cursor: sub.cursor.clone(), max_age_ms: sub.max_age_ms, principal: caller.principal.clone(), client: client.clone() })
         let read = match first {
             .Ok(r) => r,
             .Err(e) => fail e.rpc(),
@@ -347,6 +364,7 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
             id: id.clone(),
             owner: owner.clone(),
             principal: caller.principal.clone(),
+            client: client.clone(),
             url: url.clone(),
             name: sub.name.clone(),
             arguments: sub.arguments.clone(),
@@ -659,7 +677,7 @@ priv fn mcpx.take_job(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
         let .Some(h) = s.hooks.remove(id) else { return Option<HookJob>.None }
         h.busy = true
         let job = if h.queue.is_empty() {
-            HookJob.Check { id: id.clone(), generation: h.generation, name: h.name.clone(), arguments: h.arguments.clone(), principal: h.principal.clone(), position: h.position.clone() }
+            HookJob.Check { id: id.clone(), generation: h.generation, name: h.name.clone(), arguments: h.arguments.clone(), principal: h.principal.clone(), client: h.client.clone(), position: h.position.clone() }
         } else {
             let secrets: Vec<Vec<u8>> = [h.secret.clone()]
             if !h.previous.is_empty() && h.previous_until > wall { secrets.push(h.previous.clone()) }
@@ -671,8 +689,8 @@ priv fn mcpx.take_job(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
 }
 
 /// Checks a subscription's event type and queues what it found.
-priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, position: Option<str>) needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
-    let got = try mcpx.read_events(mcpx.EventRequest { name: name.clone(), arguments: arguments.clone(), cursor: position.clone(), principal: principal.clone() })
+priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, client: str, position: Option<str>) needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let got = try mcpx.read_events(mcpx.EventRequest { name: name.clone(), arguments: arguments.clone(), cursor: position.clone(), principal: principal.clone(), client: client.clone() })
     let ended = std.sync.Shared.with_mutex(state) { mut s =>
         let .Some(h) = s.hooks.remove(id) else { return Option<(str, Vec<Vec<u8>>, jsonrpc.RpcError)>.None }
         if h.generation != generation {
