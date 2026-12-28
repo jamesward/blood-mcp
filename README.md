@@ -200,6 +200,7 @@ On 2026-07-28:
 | `max_connections` | `4096` | Connections open at once, idle ones included. Past it, new connections wait in the listen backlog. |
 | `max_body` | 4 MiB | The largest request body. Answers have no limit. |
 | `retry_ms` | `500` | The `retry` a stream asks clients to wait before reconnecting. |
+| `keep_alive_ms` | `15000` | How long an SSE stream goes without a byte before the server sends a comment. A client that closed its connection cleanly is noticed only when a write fails, so within about this long (see [Cancellation](#cancellation)). A 2026-07-28 `tools/call`, `prompts/get` or `resources/read` that would answer with JSON and hasn't by then answers on an SSE stream instead. `0` sends none. |
 | `more_paths` | `[]` | More endpoint paths or patterns (see [Many endpoints](#many-endpoints-from-one-process)). |
 | `on_tie` | `.Mcp` | Who answers a `GET` of `path` that the site has a route for too, when its `Accept` ranks `text/event-stream` as high as anything else (see [Mounting](#mounting-in-a-sites-own-routes)). |
 | `sessions` | `SessionLimits {}` | How many 2025-11-25 sessions there may be, what each holds, and how long they and their streams last (below). |
@@ -878,8 +879,10 @@ room for others, and its other limits are `SessionLimits`' defaults.
 - **How a client cancels depends on the transport.** On 2025-11-25 and on stdio it sends
   `notifications/cancelled`. On 2026-07-28 Streamable HTTP it closes the connection, as the
   spec says, and a `notifications/cancelled` there is ignored: with no session, it can't say
-  whose request it means. A client that half-closes its connection while it waits for the
-  answer reads as having cancelled.
+  whose request it means. A reset connection is noticed at once. A connection closed
+  cleanly is noticed at the first write that fails, within about one `keep_alive_ms`: pkg/http keeps the request open past the client's FIN so that its answer
+  can still go out. Then the request is cancelled, and its stream counts no more against
+  `max_streams_per_client`. A client that only half-closes its connection gets its answer.
 - **A dropped 2025-11-25 connection doesn't cancel.** This follows that revision's spec:
   disconnection isn't cancellation. The handler finishes, and its messages wait for a resume.
 - **A request to a client that went away waits.** `mcpx.request` waits for its full timeout
@@ -921,7 +924,7 @@ blood check && blood lint
 | `events_compat_tests.blood` | `KnownClients`: ChatGPT's dialect on 2025 sessions, `capabilities.events`, `eventId` webhook-ids, optional `Mcp-Name` |
 | `client_events_tests.blood` | The Events client against this server |
 | `events_interop_tests.blood` | AI SDK, TanStack AI, Mastra and the Python SDK's Events client, over webhooks (Docker) |
-| `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by closing the connection, idle keep-alive connections that hold no worker, `max_connections`, `max_sessions` and `resume_ms` over HTTP, mounting in a site's routes (shared `GET /`, `Accept` ranking, the site's `check_head`, a clashing `POST`) |
+| `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by resetting or closing the connection, keep-alive comments and the switch of a slow JSON answer to SSE, idle keep-alive connections that hold no worker, `max_connections`, `max_sessions` and `resume_ms` over HTTP, mounting in a site's routes (shared `GET /`, `Accept` ranking, the site's `check_head`, a clashing `POST`) |
 | `sessions_tests.blood` | Session limits on a test clock: `max_sessions`, idle expiry, `max_session_bytes`, responses kept only while awaited, what `close` forgets, `resume_ms`, `max_backlog_bytes`, standalone streams keeping nothing |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |
