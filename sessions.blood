@@ -508,7 +508,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
             (seq, sink)
         }
         if seq > 0 && (sink is .Sse | .Events) {
-            let frame = if sink is .Sse { http.format_sse_event(.None, .Some(mcpx.event_id(stream, seq)), message, .None) } else { "data: ${message}\n\n" }
+            let frame = if sink is .Sse { http.format_sse_event(.None, .Some(mcpx.event_id(stream, seq)), message, .None) } else { http.format_sse_event(.None, .None, message, .None) }
             std.sync.Shared.with_mutex(state) { mut s => let _ = mcpx.queue_out(mut s, stream, frame) }
         }
         seq
@@ -534,7 +534,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
             },
             .Events => {
                 std.sync.Shared.with_mutex(state) { mut s =>
-                    let ok = mcpx.queue_out(mut s, stream, "data: ${message}\n\n")
+                    let ok = mcpx.queue_out(mut s, stream, http.format_sse_event(.None, .None, message, .None))
                     mcpx.mark_end(mut s, stream)
                     ok
                 }
@@ -834,7 +834,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
         }
     }
     fn task_finish(id: str, status: str, result: str, error: str, message: str) -> bool {
-        let at = mcpx.now_text()
+        let at = std.time.format_rfc3339(std.sys.Clock.wall())
         std.sync.Shared.with_mutex(state) { mut s =>
             let .Some(t) = s.tasks.remove(id) else { return false }
             if mcpx.terminal(t.status) {
@@ -852,7 +852,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
         }
     }
     fn task_await(id: str, requests: Map<str, str>) {
-        let at = mcpx.now_text()
+        let at = std.time.format_rfc3339(std.sys.Clock.wall())
         std.sync.Shared.with_mutex(state) { mut s =>
             let .Some(t) = s.tasks.remove(id) else { return }
             if !mcpx.terminal(t.status) {
@@ -866,7 +866,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
         }
     }
     fn task_update(id: str, responses: Map<str, str>) {
-        let at = mcpx.now_text()
+        let at = std.time.format_rfc3339(std.sys.Clock.wall())
         std.sync.Shared.with_mutex(state) { mut s =>
             let .Some(t) = s.tasks.remove(id) else { return }
             responses.for_each { k, v =>
@@ -883,7 +883,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
         }
     }
     fn task_cancel(id: str) {
-        let at = mcpx.now_text()
+        let at = std.time.format_rfc3339(std.sys.Clock.wall())
         std.sync.Shared.with_mutex(state) { mut s =>
             let .Some(t) = s.tasks.remove(id) else { return }
             if !mcpx.terminal(t.status) {
@@ -1011,30 +1011,20 @@ priv fn mcpx.sweep_state(mut s: State, now: u64) {
         let .Some(st) = s.streams.get_view(id) else { continue }
         let .Some(owner) = s.sessions.get_view(st.session) else { continue }
         let .Some(since) = st.idle_since else { continue }
-        let window = mcpx.ms_to_ns(owner.limits.resume_ms)
-        if !st.resumable || (window > 0 && mcpx.elapsed(now, since) >= window) { stale.push(id) }
+        let window = std.u64.saturating_mul(1_000_000, owner.limits.resume_ms)
+        if !st.resumable || (window > 0 && std.u64.saturating_sub(now, since) >= window) { stale.push(id) }
     }
     for id in stale { mcpx.forget_stream(mut s, id) }
     let busy = mcpx.busy_sessions(s)
     let idle: Vec<str> = []
     for id in s.sessions.keys_view() {
         let .Some(st) = s.sessions.get_view(id) else { continue }
-        let limit = mcpx.ms_to_ns(st.limits.idle_ms)
-        if limit > 0 && mcpx.elapsed(now, st.last_ns) >= limit && !busy.contains(id) { idle.push(id.clone()) }
+        let limit = std.u64.saturating_mul(1_000_000, st.limits.idle_ms)
+        if limit > 0 && std.u64.saturating_sub(now, st.last_ns) >= limit && !busy.contains(id) { idle.push(id.clone()) }
     }
     for id in idle { let _ = mcpx.close_session(mut s, id) }
 }
 
-/// Nanoseconds from `since` to `now`, `0` if `since` is later (another task read the clock
-/// after this one but took the lock first).
-priv fn mcpx.elapsed(now: u64, since: u64) -> u64 {
-    if now > since { now - since } else { 0 }
-}
-
-/// `ms` in nanoseconds, at most `std.u64.MAX`.
-priv fn mcpx.ms_to_ns(ms: u64) -> u64 {
-    if ms > std.u64.MAX / 1_000_000 { std.u64.MAX } else { ms * 1_000_000 }
-}
 
 priv fn mcpx.sink_of(s: State, stream: u64) -> mcpx.Sink {
     match s.streams.get_view(stream) {
@@ -1090,8 +1080,4 @@ priv fn mcpx.mark_end(mut s: State, stream: u64) {
     }
 }
 
-/// The wall-clock time as RFC 3339 text.
-pub fn mcpx.now_text() -> str needs { std.sys.Clock } {
-    std.time.format_rfc3339(std.sys.Clock.wall())
-}
 

@@ -258,7 +258,7 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
             let out: Vec<mcpx.WebhookInfo> = []
             for k in s.hooks.keys_view() {
                 if s.hooks.get_view(k) is .Some(h) {
-                    out.push(mcpx.WebhookInfo { id: h.id.clone(), name: h.name.clone(), arguments: h.arguments.encode(), active: h.active, refresh_before: mcpx.rfc3339_ms(h.refresh_before), last_delivery_at: h.last_delivery_at.clone(), last_error: h.last_error.clone(), queued: h.queue.len() })
+                    out.push(mcpx.WebhookInfo { id: h.id.clone(), name: h.name.clone(), arguments: h.arguments.encode(), active: h.active, refresh_before: std.time.format_rfc3339(std.time.Timestamp { ns: (h.refresh_before * 1_000_000).to_i64() }), last_delivery_at: h.last_delivery_at.clone(), last_error: h.last_error.clone(), queued: h.queue.len() })
                 }
             }
             out
@@ -318,7 +318,7 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
                     h.probe_at = 0
                     h.recent = []
                 }
-                let out = "{\"id\":${std.json.encode(id)},\"refreshBefore\":${std.json.encode(mcpx.rfc3339_ms(refresh_before))},\"cursor\":${mcpx.cursor_json(h.watermark)},\"truncated\":false,\"deliveryStatus\":${mcpx.delivery_status(h, was_active)}}"
+                let out = "{\"id\":${std.json.encode(id)},\"refreshBefore\":${std.json.encode(std.time.format_rfc3339(std.time.Timestamp { ns: (refresh_before * 1_000_000).to_i64() }))},\"cursor\":${mcpx.cursor_json(h.watermark)},\"truncated\":false,\"deliveryStatus\":${mcpx.delivery_status(h, was_active)}}"
                 s.hooks.insert(id.clone(), h)
                 Option<str>.Some(out)
             }
@@ -384,7 +384,7 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
             h.generation = s.generation
             s.hooks.insert(id.clone(), h)
         }
-        "{\"id\":${std.json.encode(id)},\"refreshBefore\":${std.json.encode(mcpx.rfc3339_ms(refresh_before))},\"cursor\":${mcpx.cursor_json(read.start)},\"truncated\":${read.truncated}}"
+        "{\"id\":${std.json.encode(id)},\"refreshBefore\":${std.json.encode(std.time.format_rfc3339(std.time.Timestamp { ns: (refresh_before * 1_000_000).to_i64() }))},\"cursor\":${mcpx.cursor_json(read.start)},\"truncated\":${read.truncated}}"
     }
 
 }
@@ -403,10 +403,6 @@ pub fn mcpx.wall_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns.to_u64() / 1_000_000
 }
 
-/// Wall time `ms` (milliseconds) as RFC 3339.
-pub fn mcpx.rfc3339_ms(ms: u64) -> str {
-    std.time.format_rfc3339(std.time.Timestamp { ns: (ms * 1_000_000).to_i64() })
-}
 
 /// The owner of a caller's subscriptions: its issuer and subject (or client), or the shared
 /// anonymous owner when `config.anonymous` allows callers without a principal.
@@ -753,7 +749,7 @@ priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
         let done = match outcome {
             .Accepted { .. } => {
                 h.active = true
-                h.last_delivery_at = mcpx.rfc3339_ms(wall)
+                h.last_delivery_at = std.time.format_rfc3339(std.time.Timestamp { ns: (wall * 1_000_000).to_i64() })
                 h.last_error = ""
                 h.failed_since = ""
                 true
@@ -761,7 +757,7 @@ priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
             .Refused { .. } => true,
             .Failed { reason } => {
                 h.last_error = reason.clone()
-                if h.failed_since.is_empty() { h.failed_since = mcpx.rfc3339_ms(wall) }
+                if h.failed_since.is_empty() { h.failed_since = std.time.format_rfc3339(std.time.Timestamp { ns: (wall * 1_000_000).to_i64() }) }
                 let head = h.queue[0].clone()
                 if !h.active {
                     // A failed probe: wait for the next one, without using up the retries.
