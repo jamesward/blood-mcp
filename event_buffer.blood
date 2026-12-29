@@ -34,7 +34,7 @@ pub layer mcpx.EventBuffer.Memory(max_age_ms: u64, max_events: u64): mcpx.EventB
     fn emit(name: str, e: mcpx.EventEmit) {
         let now = mcpx.wall_ms()
         let stamped = e.clone()
-        if stamped.timestamp.is_empty() { stamped.timestamp = mcpx.rfc3339_ms(now) }
+        if stamped.timestamp.is_empty() { stamped.timestamp = std.time.format_rfc3339(std.time.Timestamp { ns: (now * 1_000_000).to_i64() }) }
         std.sync.Shared.with_mutex(state) { mut s =>
             s.seq += 1
             let kept: Vec<Buffered> = []

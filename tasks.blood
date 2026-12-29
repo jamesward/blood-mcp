@@ -62,7 +62,7 @@ pub fn mcpx.task_support(name: str) -> str needs { mcpx.Tools } {
 pub fn mcpx.start_task(ctx: mcpx.Ctx) -> mcpx.Ctx needs { mcpx.Sessions, std.sys.Clock } fails { jsonrpc.RpcError } {
     if !ctx.task_id.is_empty() { return ctx.clone() }
     if ctx.task_ttl_ms == 0 || !ctx.modern || !mcpx.client_has_tasks(ctx) { fail mcpx.tasks_required() }
-    let now = mcpx.now_text()
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
     let id = mcpx.Sessions.new_id()
     let task = mcpx.TaskState {
         id: id.clone(),

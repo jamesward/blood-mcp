@@ -232,8 +232,15 @@ pub fn mcpx.introspect(config: mcpx.IntrospectionConfig, token: str) -> std.json
         fail mcpx.AuthError.Unavailable { detail: "the introspection endpoint must be https://" }
     }
     let t = config.timeout_ms
-    let form = "token=${mcpx.form_encode(token)}&token_type_hint=access_token"
-    let basic = std.enc.base64_str(std.bytes.of_str("${mcpx.form_encode(config.client_id)}:${mcpx.form_encode(config.client_secret)}"), .Standard)
+    let form = ""
+    std.url.push_query(mut form, "token", token, .Percent)
+    form.push("&token_type_hint=access_token")
+    // RFC 6749 §2.3.1: the client ID and secret are form-encoded before Basic.
+    let credentials = ""
+    std.url.encode_component(mut credentials, config.client_id)
+    credentials.push(":")
+    std.url.encode_component(mut credentials, config.client_secret)
+    let basic = std.enc.base64_str(std.bytes.of_str(credentials), .Standard)
     let req = http.ClientRequest.post(config.endpoint).with_text_body(form).with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
     for (n, v) in [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json"), ("Authorization", "Basic ${basic}")] {
         req = (try req.clone().with_header(n, v)).ok() ?? req

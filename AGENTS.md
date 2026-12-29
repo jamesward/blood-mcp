@@ -28,7 +28,9 @@ What stays after comparing this package with Blood 0.0.26's `std.sig` and `pkg.s
 - `mcpx.canonical_json` and `mcpx.json_same`: `std.json` has no canonical encoding and no order-independent equality.
 - `mcpx.challenge_param` and `quality`: `pkg/http` parses neither `WWW-Authenticate` parameters nor `Accept` q-values.
 - `mcpx.yaml_json`: `pkg/yaml` doesn't convert to JSON.
-- `mcpx.form_encode`, `rfc3339_ms` and `now_text`: `str`-returning shapes of `std.url.encode_component` and `std.time.format_rfc3339`, used by hey3d and rss2mcp.
+- `mcpx.wall_ms`: the package's times and limits are milliseconds, and `std.time.wall_ns` is nanoseconds; ghskills uses it.
+- `quoted` (`auth.blood`): `std.text.fmt_quoted` writes control bytes as `\xHH`, which isn't an RFC 9110 quoted-string.
+- `query_params` (`oauth.blood`): `http.parse_query_pairs` fails the whole query on one malformed escape; this drops only that parameter.
 - `mcpx.embed`: Blood can't read files while compiling.
 
 ## Spec compliance

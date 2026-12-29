@@ -498,14 +498,14 @@ priv fn mcpx.run_job(job: Job, pushes: std.sync.Shared<std.sync.Mutex<PushTable>
 /// Sends `texts` as SSE events on `stream`. Answers `false` once the client has gone.
 priv fn mcpx.push_send(stream: u64, texts: Vec<str>) -> bool needs { mcpx.Sessions } {
     for t in texts {
-        if !mcpx.Sessions.send_raw(stream, "data: ${t}\n\n") { return false }
+        if !mcpx.Sessions.send_raw(stream, http.format_sse_event(.None, .None, t, .None)) { return false }
     }
     true
 }
 
 /// Ends the push stream `stream`, after `last` (the final response, or `""`).
 priv fn mcpx.push_end(stream: u64, last: str) needs { mcpx.Sessions } {
-    if !last.is_empty() { let _ = mcpx.Sessions.send_raw(stream, "data: ${last}\n\n") }
+    if !last.is_empty() { let _ = mcpx.Sessions.send_raw(stream, http.format_sse_event(.None, .None, last, .None)) }
     mcpx.Sessions.end_out(stream)
     if mcpx.Sessions.peer_gone(stream) { mcpx.Sessions.drop_stream(stream) }
 }
@@ -708,7 +708,7 @@ priv layer McpExchange(server: mcpx.Server, config: mcpx.HttpConfig, auth: Optio
         let .Some((stream, kind)) = found else { return http.Exchange.pull(meta, flight, mut out) }
         if kind is .Promoted && mcpx.Sessions.answer(stream) is .Some(a) {
             // The runner is done with it: from here it's a 2026-07-28 SSE answer like any other.
-            let _ = mcpx.Sessions.send_raw(stream, "data: ${a.body}\n\n")
+            let _ = mcpx.Sessions.send_raw(stream, http.format_sse_event(.None, .None, a.body, .None))
             mcpx.Sessions.end_out(stream)
             mcpx.track(table, key, stream, .Modern)
         }
@@ -999,7 +999,7 @@ priv fn mcpx.respond_post(base: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>
     // An SSE stream: prime it, and let a runner run the handler, which sends what it needs to,
     // then the response.
     let stream = mcpx.Sessions.open_stream(req.session, .Sse)
-    let _ = mcpx.Sessions.send_raw(stream, "id: ${mcpx.event_id(stream, 0)}\nretry: ${config.retry_ms}\ndata: \n\n")
+    let _ = mcpx.Sessions.send_raw(stream, http.format_sse_event(.None, .Some(mcpx.event_id(stream, 0)), "", .Some(config.retry_ms)))
     mcpx.Sessions.set_ping(stream, ": ping\n\n", config.keep_alive_ms)
     mcpx.track(table, w.conn, stream, .Legacy)
     let _ = jobs.send(Job.Legacy { server: move server, session: req.session.clone(), stream, msg: msg.clone(), client: client.clone() })
@@ -1043,7 +1043,7 @@ priv fn mcpx.respond_get(w: Wiring, table: std.sync.Shared<std.sync.Mutex<ConnTa
     }
     let stream = mcpx.Sessions.open_stream(req.session, .Sse)
     mcpx.Sessions.set_standalone(req.session, stream)
-    let _ = mcpx.Sessions.send_raw(stream, "id: ${mcpx.event_id(stream, 0)}\nretry: ${w.config.retry_ms}\ndata: \n\n")
+    let _ = mcpx.Sessions.send_raw(stream, http.format_sse_event(.None, .Some(mcpx.event_id(stream, 0)), "", .Some(w.config.retry_ms)))
     mcpx.Sessions.set_ping(stream, ": ping\n\n", w.config.keep_alive_ms)
     mcpx.track(table, w.conn, stream, .Standalone)
     mcpx.respond_stream(stream)
