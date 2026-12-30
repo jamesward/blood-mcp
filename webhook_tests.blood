@@ -229,6 +229,19 @@ test "webhooks: what events/subscribe refuses before contacting anyone" {
     }
 }
 
+/// Waits up to `wait_ms` for every webhook subscription to record a delivery.
+priv fn delivered_within(wait_ms: u64) needs { mcpx.Webhooks, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        let pending = false
+        for h in mcpx.Webhooks.list() {
+            if h.last_delivery_at.is_empty() { pending = true }
+        }
+        if !pending || std.sys.Clock.now() > deadline { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
 test "webhooks: a refresh keeps the id and reports delivery; unsubscribe ends it" {
     provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
@@ -241,6 +254,8 @@ test "webhooks: a refresh keeps the id and reports delivery; unsubscribe ends it
             defer std.tasks.Task.cancel(move delivering)
             let a = try ev_modern("events/subscribe", subscribe_params(url, 100, "\"ttlMs\":120000,"))
             let _ = std.tasks.Task.join_ok(move receiver)
+            // The receiver returns once it has answered; deliver_webhooks records the delivery after it reads that answer.
+            delivered_within(5_000)
             let b = try ev_modern("events/subscribe", subscribe_params(url, 100, "\"ttlMs\":120000,"))
             (a, b)
         }
