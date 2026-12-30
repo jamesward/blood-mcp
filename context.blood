@@ -136,13 +136,13 @@ pub fn mcpx.notify_change(change: mcpx.Change) needs { mcpx.Sessions } {
         .ToolsList => ("notifications/tools/list_changed", ""),
         .PromptsList => ("notifications/prompts/list_changed", ""),
         .ResourcesList => ("notifications/resources/list_changed", ""),
-        .Resource(uri) => ("notifications/resources/updated", "\"uri\":${std.json.encode(uri)}"),
+        .Resource(uri) => (mcp.NOTIFICATION_RESOURCES_UPDATED, "\"uri\":${std.json.encode(uri)}"),
         .Task(id) => {
             let fields = match mcpx.Sessions.task_get(id) {
                 .Some(t) => mcpx.task_fields(t),
                 .None => "\"taskId\":${std.json.encode(id)}",
             }
-            ("notifications/tasks", fields)
+            (mcp.tasks.NOTIFICATION_TASKS, fields)
         },
     }
     let legacy = mcpx.notification(method, "{${params}}")
@@ -160,7 +160,7 @@ pub fn mcpx.notify_change(change: mcpx.Change) needs { mcpx.Sessions } {
     }
     let sep = if params.is_empty() { "" } else { "," }
     for (stream, sub) in mcpx.Sessions.listeners_for(change) {
-        let tagged = "{${params}${sep}\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${sub}}}"
+        let tagged = "{${params}${sep}\"_meta\":{${std.json.encode(mcp.META_SUBSCRIPTION_ID)}:${sub}}}"
         let _ = mcpx.Sessions.emit(stream, mcpx.notification(method, tagged))
     }
 }

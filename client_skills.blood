@@ -39,7 +39,7 @@ pub fn mcpx.SkillEntry.description(e: mcpx.SkillEntry) -> str {
 /// it doesn't offer the extension.
 pub fn mcpx.Client.skills_directory_read(c: mcpx.Client) -> Option<bool> {
     let caps = std.json.Value.parse(c.capabilities) ?? return .None
-    let ext = (caps.get_view("extensions") ?? return .None).get_view(mcpx.SKILLS_EXTENSION) ?? return .None
+    let ext = (caps.get_view("extensions") ?? return .None).get_view(mcp.skills.EXTENSION_ID) ?? return .None
     .Some((ext.get_view("directoryRead") ?? std.json.Value.Null).as_bool() ?? false)
 }
 
@@ -49,7 +49,7 @@ pub fn mcpx.Client.has_skills(c: mcpx.Client) -> bool { c.skills_directory_read(
 /// Every skill the server lists, across pages. Leaves out (with a warning on standard error)
 /// an entry that breaks the extension's rules.
 pub fn mcpx.Client.list_skills(mut c: mcpx.Client) -> Vec<mcpx.SkillEntry> needs { mcpx.ClientIo } fails { mcpx.ClientError } {
-    if !c.has_skills() { fail mcpx.ClientError.Protocol { detail: "the server doesn't offer ${mcpx.SKILLS_EXTENSION}" } }
+    if !c.has_skills() { fail mcpx.ClientError.Protocol { detail: "the server doesn't offer ${mcp.skills.EXTENSION_ID}" } }
     let out: Vec<mcpx.SkillEntry> = []
     let cursor = ""
     loop {
@@ -71,7 +71,7 @@ pub fn mcpx.Client.list_skills(mut c: mcpx.Client) -> Vec<mcpx.SkillEntry> needs
 
 /// The entry of the skill whose `SKILL.md` is `uri`.
 pub fn mcpx.Client.get_skill(mut c: mcpx.Client, uri: str) -> mcpx.SkillEntry needs { mcpx.ClientIo } fails { mcpx.ClientError } {
-    if !c.has_skills() { fail mcpx.ClientError.Protocol { detail: "the server doesn't offer ${mcpx.SKILLS_EXTENSION}" } }
+    if !c.has_skills() { fail mcpx.ClientError.Protocol { detail: "the server doesn't offer ${mcp.skills.EXTENSION_ID}" } }
     let result = c.request("skills/get", "{\"uri\":${std.json.encode(uri)}}")?
     let v = result.get("skill") ?? fail mcpx.ClientError.Protocol { detail: "skills/get result has no skill" }
     let e = mcpx.skill_entry_of(v) catch {
@@ -148,7 +148,7 @@ priv fn mcpx.Client.read_verified(mut c: mcpx.Client, entry: mcpx.SkillEntry, ur
     }
     if listed is .Some(f) {
         if bytes.len() != f.size { fail mcpx.ClientError.Verification { uri: uri.clone(), detail: "it is ${bytes.len()} bytes; its entry says ${f.size}" } }
-        let digest = "sha256:${std.enc.hex_32(std.crypto.sha256(bytes))}"
+        let digest = mcp.skills.digest_sha256(bytes)
         if digest != f.digest { fail mcpx.ClientError.Verification { uri: uri.clone(), detail: "its digest is ${digest}; its entry says ${f.digest}" } }
     }
     bytes
@@ -175,7 +175,8 @@ pub fn mcpx.skill_entry_of(v: std.json.Value) -> mcpx.SkillEntry fails { mcpx.Sk
         return mcpx.SkillEntry { uri: uri.clone(), frontmatter: fm, files: .None }
     }
     if !resources.is_array() { fail mcpx.SkillEntryError { detail: "${uri}: resources is neither an array nor \"dynamic\"" } }
-    if resources.len() > mcpx.SKILL_MAX_FILES { fail mcpx.SkillEntryError { detail: "${uri} lists more than ${mcpx.SKILL_MAX_FILES} files" } }
+    let limits = mcp.skills.VerifyLimits {}
+    if resources.len() > limits.max_manifest_files { fail mcpx.SkillEntryError { detail: "${uri} lists more than ${limits.max_manifest_files} files" } }
     let files: Vec<mcpx.SkillFileRef> = []
     let seen: Set<str> = Set.new()
     let total: u64 = 0
@@ -186,23 +187,14 @@ pub fn mcpx.skill_entry_of(v: std.json.Value) -> mcpx.SkillEntry fails { mcpx.Sk
         if file.contains("/../") || file.contains("/./") { fail mcpx.SkillEntryError { detail: "${uri}: ${file} has a . or .. segment" } }
         if !seen.insert(file.clone()) { fail mcpx.SkillEntryError { detail: "${uri}: ${file} is listed twice" } }
         let digest = (r.get_view("digest") ?? std.json.Value.Null).as_str() ?? ""
-        if !mcpx.valid_digest(digest) { fail mcpx.SkillEntryError { detail: "${uri}: ${file} has no valid sha256 digest" } }
+        if !mcp.skills.is_valid_digest(digest) { fail mcpx.SkillEntryError { detail: "${uri}: ${file} has no valid sha256 digest" } }
         let size = (r.get_view("size") ?? std.json.Value.Null).as_u64() ?? fail mcpx.SkillEntryError { detail: "${uri}: ${file} has no size" }
         total += size
         files.push(mcpx.SkillFileRef { uri: file.clone(), digest: digest.clone(), size })
     }
     if !seen.contains(uri) { fail mcpx.SkillEntryError { detail: "${uri}: resources doesn't list the SKILL.md" } }
-    if total > mcpx.SKILL_MAX_BYTES { fail mcpx.SkillEntryError { detail: "${uri} holds more than ${mcpx.SKILL_MAX_BYTES} bytes" } }
+    if total > limits.max_total_bytes { fail mcpx.SkillEntryError { detail: "${uri} holds more than ${limits.max_total_bytes} bytes" } }
     mcpx.SkillEntry { uri: uri.clone(), frontmatter: fm, files: .Some(files) }
-}
-
-priv fn mcpx.valid_digest(d: str) -> bool {
-    if d.len() != 71 || !d.starts_with("sha256:") { return false }
-    for i in 7..d.len() {
-        let b = d.byte(i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
-    }
-    true
 }
 
 /// Whether two JSON values are the same, member order aside.

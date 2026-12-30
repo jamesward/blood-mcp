@@ -41,7 +41,7 @@ test "events compatibility: who gets which workaround" {
 test "events compatibility: the spec has no Events on 2025 sessions, even for ChatGPT" {
     provide { tls.Unaudited, std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig { anonymous: true }), std.Log.Null } {
         let init = on_2025(mcpx.conformance.server(), "s1", "openai-mcp", "", "initialize", "")?
-        assert !init.contains(mcpx.EVENTS_EXTENSION)
+        assert !init.contains(mcp.events.EXTENSION_ID)
         let list = on_2025(mcpx.conformance.server(), "s2", "openai-mcp", "", "events/list", "")?
         assert list.contains("\"code\":-32601")
     }
@@ -52,7 +52,7 @@ test "events compatibility: ChatGPT's dialect on a 2025 session" {
         let server = known_clients_server()
         let init = std.json.Value.parse(on_2025(server, "c1", "openai-mcp", "", "initialize", "")?)?
         let caps = init.get("result")?.get("capabilities")?
-        assert caps.get("extensions")?.get_view(mcpx.EVENTS_EXTENSION).is_some()
+        assert caps.get("extensions")?.get_view(mcp.events.EXTENSION_ID).is_some()
         assert caps.get("events")?.encode() == "{}"
         // Found by its User-Agent too.
         let by_agent = on_2025(server, "c2", "something", "openai-mcp/1.0.0", "initialize", "")?
@@ -65,7 +65,7 @@ test "events compatibility: ChatGPT's dialect on a 2025 session" {
         // Another client on a 2025 session has no Events.
         let other = on_2025(server, "c4", "claude-code", "", "events/list", "")?
         assert other.contains("\"code\":-32601")
-        assert !on_2025(server, "c5", "claude-code", "", "initialize", "")?.contains(mcpx.EVENTS_EXTENSION)
+        assert !on_2025(server, "c5", "claude-code", "", "initialize", "")?.contains(mcp.events.EXTENSION_ID)
         // Other errors keep their codes.
         let refused = on_2025(server, "c6", "openai-mcp", "", "events/subscribe", subscribe_params("http://127.0.0.1:9/in", 100, ""))?
         assert refused.contains("\"code\":-32602")

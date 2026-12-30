@@ -17,12 +17,11 @@ priv fn mcpx.respond_modern(move server: mcpx.Server, config: mcpx.HttpConfig, c
         .Ok(m) => mcpx.RequestMeta { version: m.version.clone(), capabilities: m.capabilities.clone(), log_level: m.log_level.clone(), client_name: m.client_name.clone(), user_agent: header_of(req, "user-agent") ?? "", client: client.clone() },
         .Err(e) => return respond_with(if e.code == jsonrpc.ERR_METHOD_NOT_FOUND { 404 } else { 400 }, "application/json", mcpx.error_response(msg.id, e), ""),
     }
-    if msg.method == "subscriptions/listen" {
+    if msg.method == mcp.METHOD_SUBSCRIPTIONS_LISTEN {
         let asked = msg.params.get_view("notifications") ?? std.json.Value.Null
-        let caps = std.json.Value.parse(meta.capabilities) ?? std.json.Value.Null
-        let declared = (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcpx.TASKS_EXTENSION).is_some()
+        let declared = mcp.tasks.client_supports((try mcp.JsonObject.parse(meta.capabilities)).ok())
         if asked.get_view("taskIds").is_some() && !declared {
-            return respond_with(400, "application/json", mcpx.error_response(msg.id, mcpx.tasks_required()), "")
+            return respond_with(400, "application/json", mcpx.error_response(msg.id, mcp.tasks.missing_capability_error()), "")
         }
         return listen(server, config, conn, table, msg, client)
     }
@@ -93,7 +92,7 @@ priv fn mcpx.check_modern(req: HttpRequest, msg: mcpx.Incoming, lenient_events: 
 }
 
 priv fn mcpx.mismatch(message: str) -> jsonrpc.RpcError {
-    jsonrpc.RpcError { code: mcpx.HEADER_MISMATCH, message: "Header mismatch: ${message}" }
+    jsonrpc.RpcError { code: mcp.http.ERROR_HEADER_MISMATCH, message: "Header mismatch: ${message}" }
 }
 
 /// A header value with the `=?base64?...?=` encoding undone, or `None` when it's malformed.
@@ -184,8 +183,8 @@ priv fn mcpx.listen(server: mcpx.Server, config: mcpx.HttpConfig, conn: u64, tab
     let caps = std.json.Value.parse(mcpx.capabilities(server)) ?? std.json.Value.Null
     let filter = mcpx.agreed_filter(server, asked, caps)
     let stream = mcpx.Sessions.open_stream("", .Events)
-    let ack = "{\"notifications\":${mcpx.filter_json(filter)},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${msg.id}}}"
-    let _ = mcpx.Sessions.emit(stream, mcpx.notification("notifications/subscriptions/acknowledged", ack))
+    let ack = "{\"notifications\":${mcpx.filter_json(filter)},\"_meta\":{${std.json.encode(mcp.META_SUBSCRIPTION_ID)}:${msg.id}}}"
+    let _ = mcpx.Sessions.emit(stream, mcpx.notification(mcp.NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED, ack))
     mcpx.Sessions.add_listener(stream, msg.id, filter)
     mcpx.Sessions.set_ping(stream, ":\r\n\r\n", config.keep_alive_ms)
     track(table, conn, stream, .Listen)

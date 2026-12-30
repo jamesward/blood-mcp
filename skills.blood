@@ -14,14 +14,6 @@
 /// `ctx.endpoint`).
 namespace mcpx
 
-pub const mcpx.SKILLS_EXTENSION: str = "io.modelcontextprotocol/skills"
-/// The extension's per-skill limits: files, and their total size in bytes.
-pub const mcpx.SKILL_MAX_FILES: u64 = 512
-pub const mcpx.SKILL_MAX_BYTES: u64 = 16_777_216
-
-/// The `mimeType` of a directory resource.
-pub const mcpx.DIRECTORY_MIME_TYPE: str = "inode/directory"
-
 /// Why a skill can't be served.
 pub struct mcpx.SkillError {
     pub message: str
@@ -96,8 +88,9 @@ pub fn mcpx.skill(root: str, files: Vec<mcpx.SkillFile>) -> mcpx.Skill fails { m
         }
     }
     if !seen.contains("SKILL.md") { fail mcpx.SkillError { message: "${root} has no SKILL.md" } }
-    if files.len() > mcpx.SKILL_MAX_FILES { fail mcpx.SkillError { message: "${root} has ${files.len()} files; the limit is ${mcpx.SKILL_MAX_FILES}" } }
-    if total > mcpx.SKILL_MAX_BYTES { fail mcpx.SkillError { message: "${root} holds ${total} bytes; the limit is ${mcpx.SKILL_MAX_BYTES}" } }
+    let limits = mcp.skills.VerifyLimits {}
+    if files.len() > limits.max_manifest_files { fail mcpx.SkillError { message: "${root} has ${files.len()} files; the limit is ${limits.max_manifest_files}" } }
+    if total > limits.max_total_bytes { fail mcpx.SkillError { message: "${root} holds ${total} bytes; the limit is ${limits.max_total_bytes}" } }
     let frontmatter = mcpx.skill_frontmatter(manifest) catch {
         mcpx.SkillError { message } => fail mcpx.SkillError { message: "${root}/SKILL.md: ${message}" },
     }
@@ -298,7 +291,7 @@ priv fn mcpx.textual(mime: str) -> bool {
 /// A skill file's digest: `sha256:` and 64 hex digits.
 pub fn mcpx.skill_digest(f: mcpx.SkillFile) -> str {
     if f.stored { return f.digest.clone() }
-    "sha256:${std.enc.hex_32(std.crypto.sha256(f.content))}"
+    mcp.skills.digest_sha256(f.content)
 }
 
 /// A skill's `Skill` entry, as JSON text.
@@ -386,7 +379,7 @@ pub fn mcpx.read_skill_directory(skills: Vec<mcpx.Skill>, params: std.json.Value
             } else {
                 let dir = rest[0..slash]
                 if dirs.insert(dir.clone()) {
-                    children.push("{\"uri\":${std.json.encode("${uri}/${dir}")},\"name\":${std.json.encode(dir)},\"mimeType\":\"${mcpx.DIRECTORY_MIME_TYPE}\"}")
+                    children.push("{\"uri\":${std.json.encode("${uri}/${dir}")},\"name\":${std.json.encode(dir)},\"mimeType\":\"${mcp.skills.DIRECTORY_MIME_TYPE}\"}")
                 }
             }
         }

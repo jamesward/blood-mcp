@@ -133,12 +133,12 @@ priv fn mcpx.stdio_modern(server: mcpx.Server, msg: mcpx.Incoming) needs { mcpx.
         },
     }
     let stream = mcpx.Sessions.open_stream(mcpx.STDIO_SESSION, .Stdout)
-    if msg.method == "subscriptions/listen" {
+    if msg.method == mcp.METHOD_SUBSCRIPTIONS_LISTEN {
         let asked = msg.params.get_view("notifications") ?? std.json.Value.Null
         let caps = std.json.Value.parse(mcpx.capabilities(server)) ?? std.json.Value.Null
         let filter = mcpx.agreed_filter(server, asked, caps)
-        let ack = "{\"notifications\":${mcpx.filter_json(filter)},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${msg.id}}}"
-        let _ = mcpx.Sessions.emit(stream, mcpx.notification("notifications/subscriptions/acknowledged", ack))
+        let ack = "{\"notifications\":${mcpx.filter_json(filter)},\"_meta\":{${std.json.encode(mcp.META_SUBSCRIPTION_ID)}:${msg.id}}}"
+        let _ = mcpx.Sessions.emit(stream, mcpx.notification(mcp.NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED, ack))
         // The stream stays until the client cancels the request.
         mcpx.Sessions.add_listener(stream, msg.id, filter)
         return

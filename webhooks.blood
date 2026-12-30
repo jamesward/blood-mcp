@@ -196,8 +196,8 @@ priv enum PostOutcome {
     Accepted { body: str }
     /// 410 or 413: not to be retried.
     Refused { status: u16 }
-    /// A failure category: `connection_refused`, `timeout`, `tls_error`, `http_4xx` or `http_5xx`.
-    Failed { reason: str }
+    /// Why it failed.
+    Failed { reason: mcp.events.WebhookErrorCategory }
 }
 
 /// Webhook delivery with subscriptions in memory.
@@ -216,7 +216,7 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
         let result = mcpx.subscribe_hook(config, state, params, caller) catch {
             jsonrpc.RpcError { code, message, data } => {
                 // ChatGPT knows CallbackEndpointError by the code of the draft it implements.
-                let c = if caller.chatgpt && code == mcpx.CALLBACK_ENDPOINT_ERROR { mcpx.CHATGPT_CALLBACK_ENDPOINT_ERROR } else { code }
+                let c = if caller.chatgpt && code == mcp.events.ERROR_CALLBACK_ENDPOINT { mcpx.CHATGPT_CALLBACK_ENDPOINT_ERROR } else { code }
                 std.Log.log(.Warn, "mcpx.webhooks", "events/subscribe refused", [.Str("event", name), .Str("url", url), .Str("arguments", args), .Int("code", c.to_i64()), .Str("error", message), .Str("error_data", data.clone() ?? ""), .Bool("chatgpt", caller.chatgpt)])
                 fail jsonrpc.RpcError { code: c, message, data }
             },
@@ -240,7 +240,7 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
         let id = mcpx.webhook_id(owner, url, name, arguments)
         let removed = std.sync.Shared.with_mutex(state) { mut s => s.hooks.remove(id).is_some() }
         std.Log.log(.Info, "mcpx.webhooks", "events/unsubscribe", [.Str("subscription_id", id), .Str("event", name), .Str("url", mcpx.url_shown(url)), .Bool("found", removed)])
-        if !removed { fail jsonrpc.RpcError { code: mcpx.NOT_FOUND, message: "No such subscription", data: .Some("{\"kind\":\"subscription\"}") } }
+        if !removed { fail jsonrpc.RpcError { code: mcp.events.ERROR_NOT_FOUND, message: "No such subscription", data: .Some("{\"kind\":\"subscription\"}") } }
     }
 
     fn work() -> bool {
@@ -567,13 +567,13 @@ priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sy
         .Accepted { body } => {
             let echoed = ((try std.json.Value.parse(body)).ok() ?? std.json.Value.Null).get_view("challenge") ?? std.json.Value.Null
             let got = echoed.as_str() ?? ""
-            if std.crypto.ct_eq(std.bytes.of_str(got).view_of(), std.bytes.of_str(challenge).view_of()) { return }
+            if mcp.events.verify_challenge(challenge, got) { return }
             "challenge_failed"
         },
         .Refused { .. } => "http_4xx",
-        .Failed { reason } => reason,
+        .Failed { reason } => reason.to_str(),
     }
-    fail jsonrpc.RpcError { code: mcpx.CALLBACK_ENDPOINT_ERROR, message: "CallbackEndpointError", data: .Some("{\"reason\":${std.json.encode(reason)}}") }
+    fail jsonrpc.RpcError { code: mcp.events.ERROR_CALLBACK_ENDPOINT, message: "CallbackEndpointError", data: .Some("{\"reason\":${std.json.encode(reason)}}") }
 }
 
 /// POSTs `body` to `url`, signed with `secrets`, without following redirects, and with the
@@ -585,7 +585,7 @@ priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets
     let (level, result) = match outcome {
         .Accepted { .. } => (std.log.Level.Info, "accepted"),
         .Refused { status } => (std.log.Level.Warn, "refused ${status}"),
-        .Failed { reason } => (std.log.Level.Warn, reason.clone()),
+        .Failed { reason } => (std.log.Level.Warn, reason.to_str()),
     }
     std.Log.log(level, "mcpx.webhooks", "Webhook POST", [.Str("subscription_id", id), .Str("webhook_id", webhook_id), .Str("kind", kind), .Uint("attempt", attempt), .Str("url", mcpx.url_shown(url)), .Str("outcome", result), .Uint("bytes", body.len()), .Uint("duration_ms", ms)])
     outcome
@@ -618,22 +618,22 @@ priv fn mcpx.post_webhook_once(config: mcpx.WebhookConfig, url: str, id: str, se
         .Ok((status, text)) => {
             if status >= 200 && status < 300 { return .Accepted { body: text } }
             if status == 410 || status == 413 { return .Refused { status } }
-            if status >= 500 { return .Failed { reason: "http_5xx" } }
-            .Failed { reason: "http_4xx" }
+            if status >= 500 { return .Failed { reason: .Http5xx } }
+            .Failed { reason: .Http4xx }
         },
         .Err(e) => .Failed { reason: mcpx.failure_reason(e) },
     }
 }
 
 /// The SEP-3415 category of a failed POST.
-priv fn mcpx.failure_reason(e: http.ClientError) -> str {
+priv fn mcpx.failure_reason(e: http.ClientError) -> mcp.events.WebhookErrorCategory {
     match e {
         .Request { kind, .. } => match kind {
-            .Timeout { .. } => "timeout",
-            .Tls { .. } => "tls_error",
-            _ => "connection_refused",
+            .Timeout { .. } => .Timeout,
+            .Tls { .. } => .TlsError,
+            _ => .ConnectionRefused,
         },
-        .Response { status, .. } => if status >= 500 { "http_5xx" } else { "http_4xx" },
+        .Response { status, .. } => if status >= 500 { .Http5xx } else { .Http4xx },
     }
 }
 
@@ -756,7 +756,7 @@ priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
             },
             .Refused { .. } => true,
             .Failed { reason } => {
-                h.last_error = reason.clone()
+                h.last_error = reason.to_str()
                 if h.failed_since.is_empty() { h.failed_since = std.time.format_rfc3339(std.time.Timestamp { ns: (wall * 1_000_000).to_i64() }) }
                 let head = h.queue[0].clone()
                 if !h.active {
@@ -769,7 +769,7 @@ priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
                     h.queue[0] = head
                     false
                 } else {
-                    std.Log.log(.Warn, "mcpx.webhooks", "Webhook delivery given up", [.Str("subscription_id", id), .Str("webhook_id", head.webhook_id), .Str("kind", head.kind), .Uint("attempts", head.attempts + 1), .Str("failure", reason)])
+                    std.Log.log(.Warn, "mcpx.webhooks", "Webhook delivery given up", [.Str("subscription_id", id), .Str("webhook_id", head.webhook_id), .Str("kind", head.kind), .Uint("attempts", head.attempts + 1), .Str("failure", reason.to_str())])
                     true
                 }
             },

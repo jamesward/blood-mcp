@@ -295,7 +295,7 @@ priv fn subscribe_as(client: str, url: str, every_ms: u64) -> str needs { mcpx.W
     match try mcpx.Webhooks.subscribe(params, mcpx.WebhookCaller { client: client.clone() }) {
         .Ok(_) => "",
         .Err(e) => {
-            if e.code != mcpx.RESOURCE_EXHAUSTED { return e.message.clone() }
+            if e.code != mcp.events.ERROR_RESOURCE_EXHAUSTED { return e.message.clone() }
             let data = std.json.Value.parse(e.data ?? "{}") ?? std.json.Value.Null
             (data.get_view("limit") ?? std.json.Value.Null).as_str() ?? ""
         },

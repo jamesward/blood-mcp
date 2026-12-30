@@ -10,22 +10,9 @@
 /// gather input through MRTR first.
 namespace mcpx
 
-pub const mcpx.TASKS_EXTENSION: str = "io.modelcontextprotocol/tasks"
-
 /// Whether the request's client declared the Tasks extension.
 pub fn mcpx.client_has_tasks(ctx: mcpx.Ctx) -> bool {
-    let caps = std.json.Value.parse(ctx.client_capabilities) ?? std.json.Value.Null
-    let ext = caps.get_view("extensions") ?? return false
-    ext.get_view(mcpx.TASKS_EXTENSION).is_some()
-}
-
-/// The error for a client that must declare the extension.
-pub fn mcpx.tasks_required() -> jsonrpc.RpcError {
-    jsonrpc.RpcError {
-        code: mcpx.MISSING_REQUIRED_CLIENT_CAPABILITY,
-        message: "Missing required client capability: the ${mcpx.TASKS_EXTENSION} extension",
-        data: .Some("{\"requiredCapabilities\":{\"extensions\":{\"${mcpx.TASKS_EXTENSION}\":{}}}}"),
-    }
+    mcp.tasks.client_supports((try mcp.JsonObject.parse(ctx.client_capabilities)).ok())
 }
 
 /// A task's fields as JSON object members (without braces).
@@ -61,7 +48,7 @@ pub fn mcpx.task_support(name: str) -> str needs { mcpx.Tools } {
 /// when the client didn't declare the extension.
 pub fn mcpx.start_task(ctx: mcpx.Ctx) -> mcpx.Ctx needs { mcpx.Sessions, std.sys.Clock } fails { jsonrpc.RpcError } {
     if !ctx.task_id.is_empty() { return ctx.clone() }
-    if ctx.task_ttl_ms == 0 || !ctx.modern || !mcpx.client_has_tasks(ctx) { fail mcpx.tasks_required() }
+    if ctx.task_ttl_ms == 0 || !ctx.modern || !mcpx.client_has_tasks(ctx) { fail mcp.tasks.missing_capability_error() }
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
     let id = mcpx.Sessions.new_id()
     let task = mcpx.TaskState {
@@ -118,7 +105,7 @@ pub fn mcpx.task_inputs(ctx: mcpx.Ctx, requests: Vec<(str, mcpx.InputRequest)>) 
 
 /// Answers `tasks/get`, `tasks/update` and `tasks/cancel`.
 pub fn mcpx.task_method(ctx: mcpx.Ctx, method: str, params: std.json.Value) -> str needs { mcpx.Sessions } fails { jsonrpc.RpcError } {
-    if !mcpx.client_has_tasks(ctx) { fail mcpx.tasks_required() }
+    if !mcpx.client_has_tasks(ctx) { fail mcp.tasks.missing_capability_error() }
     let id = (params.get_view("taskId") ?? std.json.Value.Null).as_str() ?? fail jsonrpc.RpcError.invalid_params("taskId is required")
     let t = mcpx.Sessions.task_get(id) ?? fail jsonrpc.RpcError.invalid_params("unknown task ${id}")
     match method {

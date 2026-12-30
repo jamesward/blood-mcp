@@ -82,11 +82,10 @@ pub fn mcpx.ask_all(ctx: mcpx.Ctx, requests: Vec<(str, mcpx.InputRequest)>, stat
     }
     if !lacking.is_empty() {
         let parts = lacking.map { c => "${std.json.encode(c)}:{}" }
-        fail jsonrpc.RpcError {
-            code: mcpx.MISSING_REQUIRED_CLIENT_CAPABILITY,
-            message: "Missing required client capability: ${std.text.join(lacking, ", ")}",
-            data: .Some("{\"requiredCapabilities\":{${std.text.join(parts, ",")}}}"),
+        let required = mcp.JsonObject.parse("{${std.text.join(parts, ",")}}") catch {
+            _ => fail jsonrpc.RpcError.internal_error("unencodable capabilities")
         }
+        fail mcp.missing_client_capability(required, "Missing required client capability: ${std.text.join(lacking, ", ")}")
     }
     if !ctx.task_id.is_empty() {
         let got = mcpx.task_inputs(ctx, missing)?

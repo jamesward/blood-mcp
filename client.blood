@@ -306,7 +306,7 @@ pub fn mcpx.Client.request_named(mut c: mcpx.Client, method: str, params: str, n
             .Ok(r) => r,
             .Err(mcpx.ClientError.Rpc { error }) => {
                 // A tool's definition may have changed: list again, and retry once.
-                if error.code == mcpx.HEADER_MISMATCH && method == "tools/call" && !retried_header {
+                if error.code == mcp.http.ERROR_HEADER_MISMATCH && method == "tools/call" && !retried_header {
                     retried_header = true
                     let _ = c.list_tools()?
                     continue(round)

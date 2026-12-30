@@ -48,7 +48,7 @@ pub fn mcpx.conformance_client.run() needs { mcpx.ClientIo, std.sys.Env, std.sys
         url,
         info: mcp.Implementation { name: "blood-mcp-conformance-client", version: "0.1.0" },
         preferred,
-        capabilities: "{\"elicitation\":{},\"sampling\":{},\"roots\":{},\"extensions\":{\"${mcpx.SKILLS_EXTENSION}\":{}}}",
+        capabilities: "{\"elicitation\":{},\"sampling\":{},\"roots\":{},\"extensions\":{\"${mcp.skills.EXTENSION_ID}\":{}}}",
         oauth: oauth_for(scenario, context),
     })?
     defer c.close()

@@ -970,7 +970,9 @@ priv fn mcpx.respond_post(base: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>
         return mcpx.respond_rpc_error(400, jsonrpc.RpcError.invalid_request_msg("unsupported MCP-Protocol-Version: ${req.protocol}"), "")
     }
     if msg.kind is .Request && msg.method == "initialize" {
-        let session = mcpx.new_session_id()
+        let session = mcp.http.mint_session_id() catch {
+            e => return mcpx.respond_rpc_error(503, jsonrpc.RpcError.internal_error("no randomness for a session id: ${std.text.show(e)}"), "")
+        }
         mcpx.Sessions.open(session, config.sessions)
         if !principal.is_empty() { mcpx.Sessions.set_principal(session, 0, principal) }
         let _ = mcpx.Sessions.set_agent(session, "", mcpx.header_of(req, "user-agent") ?? "")
@@ -1068,11 +1070,6 @@ pub fn mcpx.host_of_authority(authority: str) -> str {
 }
 
 
-/// A new session id: 128 random bits as hex.
-priv fn mcpx.new_session_id() -> str needs { std.sys.Random } {
-    let bytes = std.sys.Random.bytes(16) ?? [0u8; 16].to_vec()
-    std.enc.hex_str_in(bytes.view_of(), .Lower)
-}
 
 priv fn mcpx.reason(status: u16) -> str {
     match status {

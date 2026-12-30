@@ -53,7 +53,7 @@ pub struct mcpx.WebhookGrant {
 /// Whether the server offers the Events extension.
 pub fn mcpx.Client.has_events(c: mcpx.Client) -> bool {
     let caps = std.json.Value.parse(c.capabilities) ?? std.json.Value.Null
-    (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcpx.EVENTS_EXTENSION).is_some()
+    (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcp.events.EXTENSION_ID).is_some()
 }
 
 /// The server's event types (`events/list`, every page).
@@ -274,10 +274,10 @@ pub fn mcpx.Client.follow_events(mut c: mcpx.Client, name: str, args: std.json.V
     let types = c.list_events()?
     let t = for d in types {
         if d.name == name { break d.clone() }
-    } else { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcpx.NOT_FOUND, message: "Unknown event type", data: .Some("{\"kind\":\"event\"}") } } }
+    } else { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcp.events.ERROR_NOT_FOUND, message: "Unknown event type", data: .Some("{\"kind\":\"event\"}") } } }
     let push = match options.delivery {
         .Some(m) => {
-            if !t.delivery.contains(m) || m is .Webhook { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcpx.UNSUPPORTED, message: "Unsupported", data: .Some("{\"feature\":\"deliveryMode\",\"value\":\"${m.wire()}\"}") } } }
+            if !t.delivery.contains(m) || m is .Webhook { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcp.events.ERROR_UNSUPPORTED, message: "Unsupported", data: .Some("{\"feature\":\"deliveryMode\",\"value\":\"${m.wire()}\"}") } } }
             m is .Push
         },
         .None => t.delivery.contains(mcpx.Delivery.Push),

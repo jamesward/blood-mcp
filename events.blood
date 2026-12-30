@@ -11,23 +11,6 @@
 /// `check_ms`, sooner while it says `has_more`.
 namespace mcpx
 
-pub const mcpx.EVENTS_EXTENSION: str = "io.modelcontextprotocol/events"
-
-/// SEP-3415's error codes. They are general-purpose: named for reuse across MCP.
-/// `NotFound`: an unknown event name, or no webhook subscription matching the key.
-pub const mcpx.NOT_FOUND: i32 = -32023
-/// `Forbidden`: the principal may not subscribe with these arguments, or lost access.
-pub const mcpx.ACCESS_FORBIDDEN: i32 = -32024
-/// `ResourceExhausted`: a server limit or quota was reached.
-pub const mcpx.RESOURCE_EXHAUSTED: i32 = -32025
-/// `Unsupported`: a well-formed request for something not offered here, such as a delivery mode.
-pub const mcpx.UNSUPPORTED: i32 = -32026
-/// `CallbackEndpointError`: a webhook endpoint failed verification or couldn't be reached.
-pub const mcpx.CALLBACK_ENDPOINT_ERROR: i32 = -32027
-
-/// The `_meta` key that tags a push stream's notifications with its subscription id.
-pub const mcpx.SUBSCRIPTION_ID_META: str = "io.modelcontextprotocol/subscriptionId"
-
 /// The most events one poll, or one check of a push stream or webhook, returns when the client
 /// sets no `maxEvents`.
 pub const mcpx.DEFAULT_MAX_EVENTS: u64 = 100
@@ -147,15 +130,15 @@ pub enum mcpx.EventError {
 pub fn mcpx.EventError.rpc(e: mcpx.EventError) -> jsonrpc.RpcError {
     match e.clone() {
         .InvalidParams { message } => jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message },
-        .NotFound => jsonrpc.RpcError { code: mcpx.NOT_FOUND, message: "Unknown event type", data: .Some("{\"kind\":\"event\"}") },
-        .Forbidden { reason } => jsonrpc.RpcError { code: mcpx.ACCESS_FORBIDDEN, message: "Forbidden", data: .Some("{\"reason\":${std.json.encode(reason)}}") },
+        .NotFound => jsonrpc.RpcError { code: mcp.events.ERROR_NOT_FOUND, message: "Unknown event type", data: .Some("{\"kind\":\"event\"}") },
+        .Forbidden { reason } => jsonrpc.RpcError { code: mcp.events.ERROR_FORBIDDEN, message: "Forbidden", data: .Some("{\"reason\":${std.json.encode(reason)}}") },
         .ResourceExhausted { limit, max } => {
             let data = if max > 0 { "{\"limit\":${std.json.encode(limit)},\"max\":${max}}" } else { "{\"limit\":${std.json.encode(limit)}}" }
-            jsonrpc.RpcError { code: mcpx.RESOURCE_EXHAUSTED, message: "ResourceExhausted", data: .Some(data) }
+            jsonrpc.RpcError { code: mcp.events.ERROR_RESOURCE_EXHAUSTED, message: "ResourceExhausted", data: .Some(data) }
         },
         .Unsupported { feature, value } => {
             let data = if value.is_empty() { "{\"feature\":${std.json.encode(feature)}}" } else { "{\"feature\":${std.json.encode(feature)},\"value\":${std.json.encode(value)}}" }
-            jsonrpc.RpcError { code: mcpx.UNSUPPORTED, message: "Unsupported", data: .Some(data) }
+            jsonrpc.RpcError { code: mcp.events.ERROR_UNSUPPORTED, message: "Unsupported", data: .Some(data) }
         },
         .Upstream { message, data } => jsonrpc.RpcError { code: jsonrpc.ERR_INTERNAL_ERROR, message, data: if data.is_empty() { .None } else { .Some(data) } },
         .Failed { error } => error,
@@ -394,7 +377,7 @@ pub fn mcpx.granted_heartbeat(params: std.json.Value, default_ms: u64) -> u64 {
 
 /// A notification on push stream `id` (the `events/stream` request's id, JSON text).
 pub fn mcpx.event_notification(method: str, fields: str, id: str) -> str {
-    let meta = "\"_meta\":{\"${mcpx.SUBSCRIPTION_ID_META}\":${id}}"
+    let meta = "\"_meta\":{\"${mcp.META_SUBSCRIPTION_ID}\":${id}}"
     let params = if fields.is_empty() { "{${meta}}" } else { "{${fields},${meta}}" }
     mcpx.notification(method, params)
 }
@@ -423,7 +406,7 @@ pub fn mcpx.event_error_notification(e: jsonrpc.RpcError, terminated: bool, id: 
 
 /// The `StreamEventsResult` that ends push stream `id` when the server ends it.
 pub fn mcpx.stream_events_result(id: str) -> str {
-    "{\"resultType\":\"complete\",\"_meta\":{\"${mcpx.SUBSCRIPTION_ID_META}\":${id}}}"
+    "{\"resultType\":\"complete\",\"_meta\":{\"${mcp.META_SUBSCRIPTION_ID}\":${id}}}"
 }
 
 /// A push subscription opened and its first read done: what `mcpx.push_events` follows.
