@@ -602,7 +602,8 @@ Provide `mcpx.Webhooks.Memory(config)` instead of `mcpx.Webhooks.None` and the s
 Webhooks secret (`whsec_` and the base64 of 24 to 64 bytes), and the server POSTs each event
 to it, signed (`webhook-id`, `webhook-timestamp`, `webhook-signature`), with
 `X-MCP-Subscription-Id`. `mcpx.serve_http` runs the deliveries on `config.workers` workers of
-its own.
+its own. The deliveries need a `tls.Tls` layer, such as `tls.Unaudited`: provide it once, at
+`main` or the test's root, in or around the `provide` that holds `mcpx.Webhooks.Memory`.
 
 ```blood
 let config = mcpx.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
@@ -711,6 +712,10 @@ request needs a bearer token. Provide an `mcpx.TokenVerifier`:
 - `mcpx.TokenVerifier.Static(tokens)` accepts a fixed list of tokens, each with its
   `mcpx.Principal`.
 
+`Jwt` with `jose.KeySet.Remote`, and `Introspection`, reach the authorization server over
+HTTPS, so they need a `tls.Tls` layer, such as `tls.Unaudited`, provided once at `main` around
+the `provide` that holds them.
+
 ```blood
 let auth = mcpx.AuthConfig {
     resource: "http://localhost:3000/mcp",
@@ -808,7 +813,8 @@ let result = c.call_tool("greet", std.json.Value.parse("{\"name\":\"Blood\"}") ?
 ```
 
 The client `needs { mcpx.ClientIo }`: `std.sys.Host`, `std.tasks.Tasks`, an `mcpx.InputHandler`,
-`http.DnsLookup`, and `http.TlsNone` (or `http.tls.Live` for `https://`).
+`http.DnsLookup`, and `http.TlsNone` (or, for `https://`, `http.tls.Live` with a `tls.Tls` layer
+such as `tls.Unaudited`, provided once at `main`).
 
 - **Lists** (`list_tools`, `list_resources`, `list_prompts`, `list_resource_templates`) follow
   `nextCursor` across pages. A tool whose `inputSchema` isn't an object, or whose

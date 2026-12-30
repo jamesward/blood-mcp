@@ -354,7 +354,7 @@ process.exit(0);
 
 @timeout(ms: 900000)
 test "interop: the TypeScript SDK's Events client follows this server by poll, push and webhook" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig { anonymous: true, allow_http: true, allow_private: true, retry_delays_ms: [500, 1_000] }), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig { anonymous: true, allow_http: true, allow_private: true, retry_delays_ms: [500, 1_000] }), std.Log.Null } {
         if !testcontainers.should_run()? { return }
         ensure_ts_image()?
         let listener = mcpx.listen_local(0)?

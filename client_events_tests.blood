@@ -61,7 +61,7 @@ priv fn events_session(port: u16, hook_url: str) -> Vec<str> needs { mcpx.Client
 }
 
 test "events client: lists, polls, follows by push and poll, and subscribes a webhook" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         let listener = mcpx.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

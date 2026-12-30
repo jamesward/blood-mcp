@@ -137,7 +137,7 @@ priv fn round_trip(lines: Vec<str>) -> bool needs { mcpx.Webhooks } {
 
 @timeout(ms: 1200000)
 test "events interop: the AI SDK, TanStack AI and Mastra clients over webhooks (KnownClients)" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcpx.Sessions.Memory, mcpx.EventBuffer.Memory(600_000, 1_000), mcpx.conformance.Incidents, mcpx.Tools.None, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Webhooks.Memory(interop_hooks()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcpx.Sessions.Memory, mcpx.EventBuffer.Memory(600_000, 1_000), mcpx.conformance.Incidents, mcpx.Tools.None, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Webhooks.Memory(interop_hooks()), std.Log.Null } {
         if !testcontainers.should_run()? { return }
         ensure_events_js_image()?
         for sdk in ["ai-sdk", "tanstack", "mastra"] {
@@ -150,7 +150,7 @@ test "events interop: the AI SDK, TanStack AI and Mastra clients over webhooks (
 
 @timeout(ms: 1200000)
 test "events interop: by default Mastra's events/subscribe without Mcp-Name is refused, as SEP-3415 says" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcpx.Sessions.Memory, mcpx.EventBuffer.Memory(600_000, 1_000), mcpx.conformance.Incidents, mcpx.Tools.None, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Webhooks.Memory(interop_hooks()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcpx.Sessions.Memory, mcpx.EventBuffer.Memory(600_000, 1_000), mcpx.conformance.Incidents, mcpx.Tools.None, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Webhooks.Memory(interop_hooks()), std.Log.Null } {
         if !testcontainers.should_run()? { return }
         ensure_events_js_image()?
         let lines = run_events_probe(events_server(.Spec), "blood-mcp-events-js:1", ["mastra"])?
@@ -163,7 +163,7 @@ test "events interop: by default Mastra's events/subscribe without Mcp-Name is r
 
 @timeout(ms: 1800000)
 test "events interop: the Python MCP SDK's Events client (PR 3822) over webhooks, to the spec" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcpx.Sessions.Memory, mcpx.EventBuffer.Memory(600_000, 1_000), mcpx.conformance.Incidents, mcpx.Tools.None, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Webhooks.Memory(interop_hooks()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcpx.Sessions.Memory, mcpx.EventBuffer.Memory(600_000, 1_000), mcpx.conformance.Incidents, mcpx.Tools.None, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Webhooks.Memory(interop_hooks()), std.Log.Null } {
         if !testcontainers.should_run()? { return }
         ensure_events_python_image()?
         let lines = run_events_probe(events_server(.Spec), "blood-mcp-events-python:${PYTHON_SDK_COMMIT}", [])?

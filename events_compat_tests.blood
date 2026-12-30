@@ -39,7 +39,7 @@ test "events compatibility: who gets which workaround" {
 }
 
 test "events compatibility: the spec has no Events on 2025 sessions, even for ChatGPT" {
-    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig { anonymous: true }), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig { anonymous: true }), std.Log.Null } {
         let init = on_2025(mcpx.conformance.server(), "s1", "openai-mcp", "", "initialize", "")?
         assert !init.contains(mcpx.EVENTS_EXTENSION)
         let list = on_2025(mcpx.conformance.server(), "s2", "openai-mcp", "", "events/list", "")?
@@ -48,7 +48,7 @@ test "events compatibility: the spec has no Events on 2025 sessions, even for Ch
 }
 
 test "events compatibility: ChatGPT's dialect on a 2025 session" {
-    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig { anonymous: true }), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig { anonymous: true }), std.Log.Null } {
         let server = known_clients_server()
         let init = std.json.Value.parse(on_2025(server, "c1", "openai-mcp", "", "initialize", "")?)?
         let caps = init.get("result")?.get("capabilities")?
@@ -70,7 +70,7 @@ test "events compatibility: ChatGPT's dialect on a 2025 session" {
         let refused = on_2025(server, "c6", "openai-mcp", "", "events/subscribe", subscribe_params("http://127.0.0.1:9/in", 100, ""))?
         assert refused.contains("\"code\":-32602")
     }
-    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         // CallbackEndpointError is ChatGPT's -32015.
         let (gone, gone_port) = hook_listener()?
         std.sys.Net.close_quiet(move gone)
@@ -80,7 +80,7 @@ test "events compatibility: ChatGPT's dialect on a 2025 session" {
 }
 
 test "events compatibility: ChatGPT's webhook deliveries carry the eventId as webhook-id" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let url = "http://127.0.0.1:${hook_port}/in"

@@ -217,7 +217,7 @@ pub struct mcpx.IntrospectionConfig {
 /// the answer says `"active": true` and its `exp`, when given, hasn't passed. Its `sub`,
 /// `client_id`, `scope`, `aud`, `iss` and `exp` become the principal. Every request costs a
 /// round trip to the authorization server; nothing is cached.
-pub layer mcpx.TokenVerifier.Introspection(config: mcpx.IntrospectionConfig): mcpx.TokenVerifier needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub layer mcpx.TokenVerifier.Introspection(config: mcpx.IntrospectionConfig): mcpx.TokenVerifier needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     fn verify(token: str) -> mcpx.Principal fails { mcpx.AuthError } {
         // TLS and name lookup are provided here: they can't be shared across workers.
         let answer = provide { http.tls.Live, http.DnsLookup } { try mcpx.introspect(config, token) }

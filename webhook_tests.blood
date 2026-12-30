@@ -124,7 +124,7 @@ test "webhooks: TTLs are clamped, and no expiry gets the longest" {
 }
 
 test "webhooks: subscribe verifies the endpoint, then delivers signed events in order" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let url = "http://127.0.0.1:${hook_port}/in"
@@ -166,7 +166,7 @@ test "webhooks: subscribe verifies the endpoint, then delivers signed events in 
 }
 
 test "webhooks: a failed POST is retried with the same webhook-id" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let url = "http://127.0.0.1:${hook_port}/in"
@@ -185,7 +185,7 @@ test "webhooks: a failed POST is retried with the same webhook-id" {
 }
 
 test "webhooks: an endpoint that doesn't echo the challenge, or isn't there, is -32027" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let secret = mcpx.parse_webhook_secret(HOOK_SECRET)?
@@ -208,12 +208,12 @@ test "webhooks: an endpoint that doesn't echo the challenge, or isn't there, is 
 }
 
 test "webhooks: what events/subscribe refuses before contacting anyone" {
-    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig {}), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig {}), std.Log.Null } {
         // SEP-3415: an authenticated principal is required.
         let anon = ev_modern("events/subscribe", subscribe_params("https://hooks.example.com/in", 100, ""))?
         assert anon.body.contains("\"code\":-32024")
     }
-    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig { anonymous: true }), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(mcpx.WebhookConfig { anonymous: true }), std.Log.Null } {
         let http_url = ev_modern("events/subscribe", subscribe_params("http://hooks.example.com/in", 100, ""))?
         assert http_url.body.contains("\"code\":-32602")
         let bad_secret = ev_modern("events/subscribe", "\"name\":\"clock.tick\",\"delivery\":{\"url\":\"https://hooks.example.com/in\",\"secret\":\"hunter2\"},")?
@@ -233,7 +233,7 @@ test "webhooks: what events/subscribe refuses before contacting anyone" {
 }
 
 test "webhooks: a refresh keeps the id and reports delivery; unsubscribe ends it" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let url = "http://127.0.0.1:${hook_port}/in"
@@ -267,7 +267,7 @@ test "webhooks: a refresh keeps the id and reports delivery; unsubscribe ends it
 }
 
 test "webhooks: a subscription the event type refuses ends with a terminated envelope" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let secret = mcpx.parse_webhook_secret(HOOK_SECRET)?
@@ -304,7 +304,7 @@ priv fn subscribe_as(client: str, url: str, every_ms: u64) -> str needs { mcpx.W
 
 test "webhooks: anonymous subscriptions are limited per client, not shared by all" {
     let config = mcpx.WebhookConfig { anonymous: true, allow_http: true, allow_private: true, pre_verified: ["http://127.0.0.1:9/"], max_per_url: 1, max_per_client: 2 }
-    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(config), std.Log.Null } {
+    provide { tls.Unaudited, std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(config), std.Log.Null } {
         let a = "ip:203.0.113.1"
         let b = "ip:203.0.113.2"
         assert subscribe_as(a, "http://127.0.0.1:9/x", 100) == ""

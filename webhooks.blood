@@ -201,7 +201,7 @@ priv enum PostOutcome {
 }
 
 /// Webhook delivery with subscriptions in memory.
-pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let state: std.sync.Shared<std.sync.Mutex<HookState>> = std.sync.Shared.new_mutex<HookState>(HookState {})
 
     fn enabled() -> bool { true }
@@ -267,7 +267,7 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
 }
 
 /// `events/subscribe`: refreshes the caller's live subscription, or makes a new one.
-priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, params: std.json.Value, caller: mcpx.WebhookCaller) -> str needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { jsonrpc.RpcError } {
+priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, params: std.json.Value, caller: mcpx.WebhookCaller) -> str needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { jsonrpc.RpcError } {
     {
         let owner = mcpx.webhook_owner(config, caller)?
         let sub = mcpx.subscription_of(params)?
@@ -543,7 +543,7 @@ priv fn mcpx.delivery_status(h: Hook, active: bool) -> str {
 
 /// Proves the endpoint at `url` wants deliveries: POSTs a `verification` envelope signed with
 /// `secret` and expects its challenge echoed. Fails `CallbackEndpointError` otherwise.
-priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: Vec<u8>) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { jsonrpc.RpcError } {
+priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: Vec<u8>) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { jsonrpc.RpcError } {
     let host = match try std.url.parse(url) {
         .Ok(u) => u.host.clone(),
         .Err(_) => "",
@@ -578,7 +578,7 @@ priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sy
 
 /// POSTs `body` to `url`, signed with `secrets`, without following redirects, and with the
 /// target's address checked at connection time.
-priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str, kind: str, attempt: u64) -> PostOutcome needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str, kind: str, attempt: u64) -> PostOutcome needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let started = std.sys.Clock.now()
     let outcome = mcpx.post_webhook_once(config, url, id, secrets, webhook_id, body)
     let ms = (std.sys.Clock.now() - started) / 1_000_000
@@ -591,7 +591,7 @@ priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets
     outcome
 }
 
-priv fn mcpx.post_webhook_once(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str) -> PostOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn mcpx.post_webhook_once(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str) -> PostOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let timestamp = mcpx.wall_ms() / 1_000
     let t = config.delivery_timeout_ms
     let req = http.ClientRequest.post(url).with_text_body(body).with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
@@ -680,7 +680,7 @@ priv fn mcpx.take_job(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
 }
 
 /// Checks a subscription's event type and queues what it found.
-priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, client: str, position: Option<str>) needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, client: str, position: Option<str>) needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let got = try mcpx.read_events(mcpx.EventRequest { name: name.clone(), arguments: arguments.clone(), cursor: position.clone(), principal: principal.clone(), client: client.clone() })
     let ended = std.sync.Shared.with_mutex(state) { mut s =>
         let .Some(h) = s.hooks.remove(id) else { return Option<(str, Vec<Vec<u8>>, jsonrpc.RpcError)>.None }
@@ -727,7 +727,7 @@ priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sy
 }
 
 /// POSTs a subscription's next message and records how it went.
-priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, url: str, secrets: Vec<Vec<u8>>, message: Outgoing) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, url: str, secrets: Vec<Vec<u8>>, message: Outgoing) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let outcome = mcpx.post_webhook(config, url, id, secrets, message.webhook_id, message.body, message.kind, message.attempts + 1)
     let wall = mcpx.wall_ms()
     std.sync.Shared.with_mutex(state) { mut s =>
