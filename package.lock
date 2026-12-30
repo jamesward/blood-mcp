@@ -4,6 +4,7 @@ Lock {
       name: "crypto"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
       commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
       hash: "blake3:af00622aba5fb0bfcf51ee42ca4ca2c5e69a596cde2d53a7b727f53084a3a581"
       path: "pkg/crypto"
@@ -81,6 +82,7 @@ Lock {
       name: "mcp.client"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
       commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
       hash: "blake3:f5b8d7df26a6cbdbc6341111a8b68575ee0b8c024daffe672e368a7def113476"
       path: "pkg/mcp/client"
@@ -106,6 +108,15 @@ Lock {
       path: "pkg/mcp/http"
       deps: ["http", "jsonrpc", "mcp", "mcp.client"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "mcp.oauth"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:4751b53612fdb76796cc419d52b359331842b5cdf27a972047a164f1de401bba"
+      path: "pkg/mcp/oauth"
     }
     LockedDep {
       name: "mcp.skills"

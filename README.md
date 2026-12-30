@@ -603,7 +603,8 @@ Webhooks secret (`whsec_` and the base64 of 24 to 64 bytes), and the server POST
 to it, signed (`webhook-id`, `webhook-timestamp`, `webhook-signature`), with
 `X-MCP-Subscription-Id`. `mcpx.serve_http` runs the deliveries on `config.workers` workers of
 its own. The deliveries need a `tls.Tls` layer, such as `tls.Unaudited`: provide it once, at
-`main` or the test's root, in or around the `provide` that holds `mcpx.Webhooks.Memory`.
+`main` or the test's root, in or around the `provide` that holds `mcpx.Webhooks.Memory`, and a
+`crypto.Crypto` layer, such as `crypto.Unaudited`, to sign them (`mcp.events.sign_webhook`).
 
 ```blood
 let config = mcpx.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
@@ -687,8 +688,9 @@ dropped, drops repeated event ids, and fails with the server's error when the su
 terminated. `FollowOptions.delivery` forces a mode and `cursor` resumes. The protocol's own
 requests are `list_events`, `poll_events`, `stream_events`, `subscribe_webhook` and
 `unsubscribe_webhook`. A webhook receiver checks each delivery with
-`mcpx.verify_webhook(secret, mcpx.WebhookDelivery { id, timestamp, signature, body }, now_s)`, and
-`mcpx.new_webhook_secret()` makes a secret.
+`mcp.events.verify_webhook(secret, mcp.events.WebhookHeaders { id, timestamp, signature }, body, now_s)`
+(it `needs { crypto.Crypto }`, such as `crypto.Unaudited`), and `mcpx.new_webhook_secret()`
+makes a secret.
 
 ## Authorization
 

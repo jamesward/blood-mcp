@@ -52,6 +52,7 @@ pub fn mcpx.Client.list_skills(mut c: mcpx.Client) -> Vec<mcpx.SkillEntry> needs
     if !c.has_skills() { fail mcpx.ClientError.Protocol { detail: "the server doesn't offer ${mcp.skills.EXTENSION_ID}" } }
     let out: Vec<mcpx.SkillEntry> = []
     let cursor = ""
+    let pages = page_tracker()?
     loop {
         let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
         let result = c.request("skills/list", params)?
@@ -64,7 +65,7 @@ pub fn mcpx.Client.list_skills(mut c: mcpx.Client) -> Vec<mcpx.SkillEntry> needs
                 .Err(e) => warn("leaving out a skill: ${e.detail}"),
             }
         }
-        cursor = (result.get_view("nextCursor") ?? std.json.Value.Null).as_str() ?? ""
+        cursor = next_cursor(mut pages, result, items.len())?
         if cursor.is_empty() { return out }
     }
 }
@@ -112,6 +113,7 @@ pub fn mcpx.Client.read_directory(mut c: mcpx.Client, uri: str) -> Vec<std.json.
     if c.skills_directory_read() != .Some(true) { fail mcpx.ClientError.Protocol { detail: "the server doesn't declare directoryRead" } }
     let out: Vec<std.json.Value> = []
     let cursor = ""
+    let pages = page_tracker()?
     loop {
         let params = if cursor.is_empty() { "{\"uri\":${std.json.encode(uri)}}" } else { "{\"uri\":${std.json.encode(uri)},\"cursor\":${std.json.encode(cursor)}}" }
         let result = c.request("resources/directory/read", params)?
@@ -119,7 +121,7 @@ pub fn mcpx.Client.read_directory(mut c: mcpx.Client, uri: str) -> Vec<std.json.
         for i in 0..items.len() {
             if items.at_view(i) is .Some(v) { out.push(v.to_owned()) }
         }
-        cursor = (result.get_view("nextCursor") ?? std.json.Value.Null).as_str() ?? ""
+        cursor = next_cursor(mut pages, result, items.len())?
         if cursor.is_empty() { return out }
     }
 }

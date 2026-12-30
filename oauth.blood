@@ -62,9 +62,10 @@ const MAX_STEP_UPS: u64 = 2
 pub fn mcpx.Client.reauthorize(mut c: mcpx.Client, status: u16, challenge: str, mut tries: mcpx.AuthTries) -> bool needs { mcpx.ClientIo } fails { mcpx.ClientError } {
     let cfg = c.config.oauth ?? return false
     if status == 403 {
-        if mcpx.challenge_param(challenge, "error") != "insufficient_scope" || cfg.client_credentials { return false }
+        let bearer = mcpx.bearer_challenge(challenge)
+        if bearer.error != .Some("insufficient_scope") || cfg.client_credentials { return false }
         if tries.step_ups >= MAX_STEP_UPS { return false }
-        let wanted = mcpx.scope_list(mcpx.challenge_param(challenge, "scope"))
+        let wanted = mcpx.scope_list(bearer.scope ?? "")
         let missing = wanted.filter { s => !c.oauth.scopes.contains(s) }
         if missing.is_empty() { return false }
         for s in missing { c.oauth.scopes.push(s.clone()) }
@@ -117,7 +118,8 @@ priv fn mcpx.oauth_token_pair(s: mcpx.OAuthSession, cfg: mcpx.OAuthConfig) -> (s
             form.push("&")
             std.url.push_query(mut form, "scope", std.text.join(cfg.scopes, " "), .Percent)
         }
-        return mcpx.token_request(mcpx.TokenClient { endpoint: s.token_endpoint.clone(), client_id: cfg.client_id.clone(), secret: cfg.client_secret.clone(), method: "client_secret_basic" }, form)?
+        let client = mcp.oauth.ClientCredentials { client_id: cfg.client_id.clone(), client_secret: .Some(cfg.client_secret.clone()), auth_method: .ClientSecretBasic }
+        return mcpx.token_request(s.token_endpoint, client, form)?
     }
     mcpx.authorization_code_flow(s, cfg)?
 }
@@ -125,9 +127,16 @@ priv fn mcpx.oauth_token_pair(s: mcpx.OAuthSession, cfg: mcpx.OAuthConfig) -> (s
 /// Finds the authorization server for the MCP server at `url` and identifies the client
 /// there. `challenge` is the `WWW-Authenticate` of the refusal, or `""`.
 pub fn mcpx.oauth_resolve(url: str, cfg: mcpx.OAuthConfig, challenge: str) -> mcpx.OAuthSession needs { mcpx.ClientIo } fails { mcpx.ClientError } {
-    let advertised = mcpx.challenge_param(challenge, "resource_metadata")
+    let bearer = mcpx.bearer_challenge(challenge)
+    let advertised = bearer.resource_metadata ?? ""
     let named: Vec<str> = [advertised.clone()]
-    let candidates = if advertised.is_empty() { mcpx.default_prm_urls(url) } else { named }
+    let candidates = if advertised.is_empty() {
+        mcp.oauth.protected_resource_metadata_urls(url) catch {
+            e => fail mcpx.ClientError.Auth { detail: "no metadata URL for ${url}: ${e.message}" }
+        }
+    } else {
+        named
+    }
     let prm_found = mcpx.first_json(candidates)
     let (resource, meta, prm) = match prm_found {
         .Some((prm_url, prm)) => {
@@ -143,7 +152,10 @@ pub fn mcpx.oauth_resolve(url: str, cfg: mcpx.OAuthConfig, challenge: str) -> mc
         // origin is the authorization server, with default endpoints if it has no metadata.
         .None => {
             if !advertised.is_empty() { fail mcpx.ClientError.Auth { detail: "no protected resource metadata at ${advertised}" } }
-            let origin = mcpx.origin_of(url)
+            let origin = match try std.url.parse(url) {
+                .Ok(u) => u.origin(),
+                .Err(e) => fail mcpx.ClientError.Auth { detail: "${url} isn't a URL: ${std.text.show(e)}" },
+            }
             let meta = (try mcpx.as_metadata(origin)).ok() ?? mcpx.AsMetadata {
                 issuer: origin.clone(),
                 authorization_endpoint: "${origin}/authorize",
@@ -156,7 +168,7 @@ pub fn mcpx.oauth_resolve(url: str, cfg: mcpx.OAuthConfig, challenge: str) -> mc
     let scopes = if !cfg.scopes.is_empty() {
         cfg.scopes.clone()
     } else {
-        let hinted = mcpx.scope_list(mcpx.challenge_param(challenge, "scope"))
+        let hinted = mcpx.scope_list(bearer.scope ?? "")
         if !hinted.is_empty() {
             hinted
         } else {
@@ -221,7 +233,10 @@ pub struct mcpx.AsMetadata {
 /// The metadata of the authorization server `issuer`, from its well-known URLs in the order
 /// the spec gives. Its `issuer` must be `issuer` exactly (RFC 8414 §3.3).
 pub fn mcpx.as_metadata(issuer: str) -> mcpx.AsMetadata needs { mcpx.ClientIo } fails { mcpx.ClientError } {
-    let (_, m) = mcpx.first_json(mcpx.as_metadata_urls(issuer)) ?? fail mcpx.ClientError.Auth { detail: "no authorization server metadata for ${issuer}" }
+    let urls = mcp.oauth.auth_server_metadata_urls(issuer) catch {
+        e => fail mcpx.ClientError.Auth { detail: "no metadata URL for ${issuer}: ${e.message}" }
+    }
+    let (_, m) = mcpx.first_json(urls) ?? fail mcpx.ClientError.Auth { detail: "no authorization server metadata for ${issuer}" }
     let declared = (m.get_view("issuer") ?? std.json.Value.Null).as_str() ?? ""
     if declared != issuer { fail mcpx.ClientError.Auth { detail: "the authorization server metadata names issuer ${declared}, not ${issuer}" } }
     mcpx.AsMetadata {
@@ -249,114 +264,109 @@ priv fn mcpx.json_strs(v: std.json.Value, key: str) -> Vec<str> {
 
 /// The authorization server the MCP server's metadata names now, or `""`.
 priv fn mcpx.current_authorization_server(url: str) -> str needs { mcpx.ClientIo } {
-    let (_, prm) = mcpx.first_json(mcpx.default_prm_urls(url)) ?? return ""
+    let urls = (try mcp.oauth.protected_resource_metadata_urls(url)).ok() ?? return ""
+    let (_, prm) = mcpx.first_json(urls) ?? return ""
     let servers = prm.get_view("authorization_servers") ?? std.json.Value.Null
     (servers.at_view(0) ?? std.json.Value.Null).as_str() ?? ""
 }
 
 /// Registers the client (RFC 7591): its id, secret and token endpoint authentication method.
 priv fn mcpx.register_client(endpoint: str, cfg: mcpx.OAuthConfig, scopes: Vec<str>) -> (str, str, str) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
-    let loopback = cfg.redirect_uri.starts_with("http://127.0.0.1") || cfg.redirect_uri.starts_with("http://localhost") || cfg.redirect_uri.starts_with("http://[::1]")
-    let body = "{\"client_name\":${std.json.encode(cfg.client_name)},\"redirect_uris\":[${std.json.encode(cfg.redirect_uri)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\",\"application_type\":\"${if loopback { "native" } else { "web" }}\""
-    if !scopes.is_empty() { body.push(",\"scope\":${std.json.encode(std.text.join(scopes, " "))}") }
-    body.push("}")
+    let loopback = match try std.url.parse(cfg.redirect_uri) {
+        .Ok(u) => u.scheme == "http" && (u.host == "127.0.0.1" || u.host == "localhost" || u.host == "[::1]" || u.host == "::1"),
+        .Err(_) => false,
+    }
+    let scope = if scopes.is_empty() { Option<str>.None } else { Option<str>.Some(std.text.join(scopes, " ")) }
+    let request = mcp.oauth.DcrRequest { client_name: cfg.client_name.clone(), redirect_uris: [cfg.redirect_uri.clone()], application_type: if loopback { .Native } else { .Web }, scope }
+    let body = mcp.oauth.encode_dcr_request(request) catch {
+        e => fail mcpx.ClientError.Auth { detail: "can't register the client: ${e.message}" }
+    }
     let req = http.ClientRequest.post(endpoint).with_json_body(body)
     let req = (try req.clone().with_header("Accept", "application/json")).ok() ?? req
     let (status, _, text) = mcpx.oauth_exchange(req)?
     if status < 200 || status >= 300 { fail mcpx.ClientError.Auth { detail: "client registration at ${endpoint} answered ${status}: ${text}" } }
-    let v = std.json.Value.parse(text) ?? fail mcpx.ClientError.Auth { detail: "client registration answered something that isn't JSON" }
-    let id = mcpx.json_str(v, "client_id")
-    if id.is_empty() { fail mcpx.ClientError.Auth { detail: "client registration answered no client_id" } }
-    (id, mcpx.json_str(v, "client_secret"), mcpx.json_str(v, "token_endpoint_auth_method"))
+    let got = mcp.oauth.parse_dcr_response(text) catch {
+        e => fail mcpx.ClientError.Auth { detail: "client registration answered badly: ${e.message}" }
+    }
+    (got.client_id.clone(), got.client_secret ?? "", got.token_endpoint_auth_method ?? "")
 }
 
 /// The authorization code flow with PKCE: the access token and refresh token.
 priv fn mcpx.authorization_code_flow(s: mcpx.OAuthSession, cfg: mcpx.OAuthConfig) -> (str, str) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
     if s.authorization_endpoint.is_empty() { fail mcpx.ClientError.Auth { detail: "the authorization server has no authorization endpoint" } }
-    let verifier = mcpx.random_url_safe(32)
-    let state = mcpx.random_url_safe(16)
-    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
-    let url = ""
-    std.url.push_with_query(mut url, s.authorization_endpoint, "response_type", "code", .Percent)
-    let fields: Vec<(str, str)> = [("client_id", s.client_id.clone()), ("redirect_uri", cfg.redirect_uri.clone()), ("code_challenge", challenge), ("code_challenge_method", "S256"), ("state", state.clone()), ("resource", s.resource.clone())]
-    if !s.scopes.is_empty() { fields.push(("scope", std.text.join(s.scopes, " "))) }
-    for (k, v) in fields {
-        url.push("&")
-        std.url.push_query(mut url, k, v, .Percent)
+    let entropy: [u8; 32] = [0u8; 32]
+    std.slice.copy_from(mut entropy, mcpx.random_bytes(32)?.view_of())
+    let pkce = mcp.oauth.Pkce.from_entropy(entropy)
+    std.mem.volatile_zero(mut entropy)
+    let state = std.enc.base64_str(mcpx.random_bytes(16)?.view_of(), .UrlNoPad)
+    let scope = if s.scopes.is_empty() { Option<str>.None } else { Option<str>.Some(std.text.join(s.scopes, " ")) }
+    let url = mcp.oauth.build_authorization_url(mcp.oauth.AuthorizationRequest {
+        authorization_endpoint: s.authorization_endpoint.clone(),
+        client_id: s.client_id.clone(),
+        redirect_uri: cfg.redirect_uri.clone(),
+        code_challenge: pkce.challenge.clone(),
+        state: state.clone(),
+        resource: s.resource.clone(),
+        scope,
+    }) catch {
+        e => fail mcpx.ClientError.Auth { detail: "can't build the authorization request: ${e.message}" }
     }
     let req = http.ClientRequest.get(url)
     let (status, location, text) = mcpx.oauth_exchange(req)?
     if location.is_empty() { fail mcpx.ClientError.Auth { detail: "the authorization endpoint answered ${status} without a redirect: ${text}" } }
-    let params = mcpx.query_params(location)
-    // RFC 9207: check `iss` before acting on anything else in the response.
-    match params.get_view("iss") {
-        .Some(i) => if i != s.issuer { fail mcpx.ClientError.Auth { detail: "the authorization response's iss ${i} isn't ${s.issuer}" } },
-        .None => if s.iss_supported { fail mcpx.ClientError.Auth { detail: "the authorization server sends iss, but this response has none" } },
+    // RFC 9207 `iss` is checked before anything else in the response.
+    let answer = mcp.oauth.validate_callback(location, state, s.issuer, s.iss_supported) catch {
+        e => fail mcpx.ClientError.Auth { detail: "the authorization response is refused: ${e.message}" }
     }
-    if !(params.get_view("state") is .Some(st) && st == state) { fail mcpx.ClientError.Auth { detail: "the authorization response's state doesn't match" } }
-    if params.get_view("error") is .Some(e) { fail mcpx.ClientError.Auth { detail: "authorization failed: ${e} ${params.get_cloned("error_description") ?? ""}" } }
-    let code = params.get_cloned("code") ?? fail mcpx.ClientError.Auth { detail: "the authorization response has no code" }
-    let form = "grant_type=authorization_code"
-    for (k, v) in [("code", code), ("redirect_uri", cfg.redirect_uri.clone()), ("code_verifier", verifier), ("resource", s.resource.clone())] {
-        form.push("&")
-        std.url.push_query(mut form, k, v, .Percent)
+    let code = match answer {
+        .Authorized { code, .. } => code,
+        .Denied { error, .. } => fail mcpx.ClientError.Auth { detail: "authorization failed: ${error.error} ${error.error_description ?? ""}" },
     }
-    mcpx.token_request(mcpx.token_client(s), form)?
+    let client = mcpx.token_client(s)
+    let form = mcp.oauth.encode_code_exchange_form(mcp.oauth.CodeExchangeRequest { code, redirect_uri: cfg.redirect_uri.clone(), code_verifier: pkce.verifier.clone(), resource: s.resource.clone(), client: client.clone() }) catch {
+        e => fail mcpx.ClientError.Auth { detail: "can't build the token request: ${e.message}" }
+    }
+    mcpx.token_request(s.token_endpoint, client, form)?
 }
 
 /// A refreshed access token, and the new refresh token if one came.
 priv fn mcpx.oauth_refresh(s: mcpx.OAuthSession) -> (str, str) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
-    let form = "grant_type=refresh_token&"
-    std.url.push_query(mut form, "refresh_token", s.refresh_token, .Percent)
-    form.push("&")
-    std.url.push_query(mut form, "resource", s.resource, .Percent)
-    mcpx.token_request(mcpx.token_client(s), form)?
-}
-
-/// Who asks the token endpoint, and how it authenticates.
-priv struct mcpx.TokenClient {
-    endpoint: str
-    client_id: str
-    secret: str
-    /// `client_secret_basic` or `client_secret_post`; unused without a secret.
-    method: str
-}
-
-priv fn mcpx.token_client(s: mcpx.OAuthSession) -> mcpx.TokenClient {
-    mcpx.TokenClient { endpoint: s.token_endpoint.clone(), client_id: s.client_id.clone(), secret: s.client_secret.clone(), method: s.auth_method.clone() }
-}
-
-/// POSTs `form` to the token endpoint with the client's authentication: the access token and
-/// refresh token.
-priv fn mcpx.token_request(t: mcpx.TokenClient, form: str) -> (str, str) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
-    let endpoint = t.endpoint.clone()
-    let client_id = t.client_id.clone()
-    let secret = t.secret.clone()
-    let method = t.method.clone()
-    if endpoint.is_empty() { fail mcpx.ClientError.Auth { detail: "the authorization server has no token endpoint" } }
-    let body = form.clone()
-    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
-    if secret.is_empty() {
-        body.push("&")
-        std.url.push_query(mut body, "client_id", client_id, .Percent)
-    } else if method == "client_secret_post" {
-        body.push("&")
-        std.url.push_query(mut body, "client_id", client_id, .Percent)
-        body.push("&")
-        std.url.push_query(mut body, "client_secret", secret, .Percent)
-    } else {
-        headers.push(("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str("${client_id}:${secret}"), .Standard)}"))
+    let client = mcpx.token_client(s)
+    let form = mcp.oauth.encode_refresh_form(mcp.oauth.RefreshRequest { refresh_token: s.refresh_token.clone(), resource: s.resource.clone(), client: client.clone() }) catch {
+        e => fail mcpx.ClientError.Auth { detail: "can't build the refresh request: ${e.message}" }
     }
-    let req = http.ClientRequest.post(endpoint).with_text_body(body)
+    mcpx.token_request(s.token_endpoint, client, form)?
+}
+
+/// How the client authenticates at the token endpoint: `auth_method` with a secret, else as a
+/// public client.
+priv fn mcpx.token_client(s: mcpx.OAuthSession) -> mcp.oauth.ClientCredentials {
+    if s.client_secret.is_empty() { return mcp.oauth.ClientCredentials { client_id: s.client_id.clone() } }
+    let method = if s.auth_method == "client_secret_post" { mcp.oauth.TokenAuthMethod.ClientSecretPost } else { mcp.oauth.TokenAuthMethod.ClientSecretBasic }
+    mcp.oauth.ClientCredentials { client_id: s.client_id.clone(), client_secret: .Some(s.client_secret.clone()), auth_method: method }
+}
+
+/// POSTs `form` (which carries the client's credentials unless they go in `Basic`) to the token
+/// endpoint: the access token and refresh token.
+priv fn mcpx.token_request(endpoint: str, client: mcp.oauth.ClientCredentials, form: str) -> (str, str) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
+    if endpoint.is_empty() { fail mcpx.ClientError.Auth { detail: "the authorization server has no token endpoint" } }
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
+    if client.auth_method is .ClientSecretBasic {
+        let basic = mcp.oauth.encode_basic_auth_header(client.client_id, client.client_secret ?? "") catch {
+            e => fail mcpx.ClientError.Auth { detail: "can't authenticate at the token endpoint: ${e.message}" }
+        }
+        headers.push(("Authorization", basic))
+    }
+    let req = http.ClientRequest.post(endpoint).with_text_body(form)
     for (n, v) in headers {
         req = (try req.clone().with_header(n, v)).ok() ?? req
     }
     let (status, _, text) = mcpx.oauth_exchange(req)?
     if status < 200 || status >= 300 { fail mcpx.ClientError.Auth { detail: "the token endpoint answered ${status}: ${text}" } }
-    let v = std.json.Value.parse(text) ?? fail mcpx.ClientError.Auth { detail: "the token endpoint answered something that isn't JSON" }
-    let token = mcpx.json_str(v, "access_token")
-    if token.is_empty() { fail mcpx.ClientError.Auth { detail: "the token response has no access_token" } }
-    (token, mcpx.json_str(v, "refresh_token"))
+    let tokens = mcp.oauth.parse_token_response(text, (mcpx.wall_ms() / 1_000).to_i64()) catch {
+        e => fail mcpx.ClientError.Auth { detail: "the token response is refused: ${e.message}" }
+    }
+    (tokens.access_token.clone(), tokens.refresh_token ?? "")
 }
 
 /// One OAuth exchange, redirects not followed: status, `Location`, body.
@@ -386,27 +396,6 @@ priv fn mcpx.first_json(urls: Vec<str>) -> Option<(str, std.json.Value)> needs {
     .None
 }
 
-/// Where a server's Protected Resource Metadata may be (RFC 9728 §3.1): under its path, then
-/// at the root.
-pub fn mcpx.default_prm_urls(url: str) -> Vec<str> {
-    let origin = mcpx.origin_of(url)
-    let root = "${origin}/.well-known/oauth-protected-resource"
-    let path = mcpx.trim_slash(path_of(url))
-    if path.is_empty() || path == "/" { return [root] }
-    ["${root}${path}", root]
-}
-
-/// Where an authorization server's metadata may be, in the order the spec gives.
-pub fn mcpx.as_metadata_urls(issuer: str) -> Vec<str> {
-    let trimmed = mcpx.trim_slash(issuer)
-    let origin = mcpx.origin_of(trimmed)
-    let path = if origin.len() < trimmed.len() { trimmed[origin.len()..trimmed.len()].clone() } else { "" }
-    if path.is_empty() {
-        return ["${trimmed}/.well-known/oauth-authorization-server", "${trimmed}/.well-known/openid-configuration"]
-    }
-    ["${origin}/.well-known/oauth-authorization-server${path}", "${origin}/.well-known/openid-configuration${path}", "${origin}${path}/.well-known/openid-configuration"]
-}
-
 /// Whether metadata `resource` is the MCP server at `url` (RFC 9728 §3.3): same origin, and
 /// its path is the server's or a prefix of it.
 pub fn mcpx.resource_matches(resource: str, url: str) -> bool {
@@ -414,14 +403,6 @@ pub fn mcpx.resource_matches(resource: str, url: str) -> bool {
     let r = mcpx.trim_slash(path_of(resource))
     let s = mcpx.trim_slash(path_of(url))
     r.is_empty() || r == "/" || s == r || s.starts_with("${r}/")
-}
-
-/// `scheme://host[:port]` of `url`.
-priv fn mcpx.origin_of(url: str) -> str {
-    let scheme_end = (try url.find("://")).ok() ?? return url.clone()
-    let end = (try url.find_from("/", scheme_end + 3)).ok() ?? url.len()
-    let q = (try url.find("?")).ok() ?? url.len()
-    url[0..std.num.min(end, q)].clone()
 }
 
 /// Whether `a` and `b` are URLs of one origin (RFC 6454): scheme, host and port, with the
@@ -434,50 +415,19 @@ priv fn mcpx.same_origin(a: str, b: str) -> bool {
 
 priv fn mcpx.trim_slash(s: str) -> str { if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() } }
 
-/// The value of parameter `name` in a `WWW-Authenticate` challenge, unquoted, or `""`.
-pub fn mcpx.challenge_param(header: str, name: str) -> str {
-    let marker = "${name}="
-    let from: u64 = 0
-    loop {
-        let at = (try header.find_from(marker, from)).ok() ?? return ""
-        let boundary = at == 0 || header.byte(at - 1) == ' ' || header.byte(at - 1) == ','
-        if !boundary {
-            from = at + 1
-            continue
-        }
-        let rest = header[at + marker.len()..header.len()].clone()
-        if rest.starts_with("\"") {
-            let close = (try rest.find_from("\"", 1)).ok() ?? rest.len()
-            let inner = rest[1..close].clone()
-            return inner.replace("\\\"", "\"")
-        }
-        let comma = (try rest.find(",")).ok() ?? rest.len()
-        return rest[0..comma].trim().clone()
-    }
-}
-
 priv fn mcpx.scope_list(text: str) -> Vec<str> { text.split(" ").filter { s => !s.is_empty() } }
 
-/// The query parameters of `url`, percent-decoded. A parameter with a malformed escape is left out.
-priv fn mcpx.query_params(url: str) -> Map<str, str> {
-    let out: Map<str, str> = Map.new()
-    let q = (try url.find("?")).ok() ?? return out
-    let end = (try url.find("#")).ok() ?? url.len()
-    let query = url[q + 1..end].clone()
-    let at: u64 = 0
-    loop {
-        let p = std.url.next_param(query, mut at) catch {
-            NotFound => break,
-            std.Malformed { .. } => continue,
-        }
-        out.insert(p.key.clone(), p.value.clone())
-    }
-    out
+/// The first Bearer challenge in a `WWW-Authenticate` header, parsed by
+/// `mcp.oauth.parse_www_authenticate`. A header that doesn't parse counts as no challenge.
+priv fn mcpx.bearer_challenge(header: str) -> mcp.oauth.BearerChallenge {
+    if header.is_empty() { return mcp.oauth.BearerChallenge {} }
+    let all = (try mcp.oauth.parse_www_authenticate(header)).ok() ?? []
+    all.get_cloned(0) ?? mcp.oauth.BearerChallenge {}
 }
 
-
-
-priv fn mcpx.random_url_safe(n: u64) -> str needs { std.sys.Random } {
-    let bytes = std.sys.Random.bytes(n) ?? []
-    std.enc.base64_str(bytes, .UrlNoPad)
+/// `n` random bytes. Fails rather than authorize with a predictable verifier or state.
+priv fn mcpx.random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { mcpx.ClientError } {
+    std.sys.Random.bytes(n) catch {
+        e => fail mcpx.ClientError.Auth { detail: "no randomness for PKCE and state: ${std.text.show(e)}" }
+    }
 }

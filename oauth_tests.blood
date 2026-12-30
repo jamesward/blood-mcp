@@ -1,22 +1,20 @@
 namespace mcpx
 
-test "oauth: an authorization response's query parameters are decoded, without the fragment" {
-    let params = query_params("http://localhost:3000/callback?code=a%2Bb&state=x+y&iss=https%3A%2F%2Fas.example#code=other")
-    assert params.get_cloned("code") == .Some("a+b")
-    assert params.get_cloned("state") == .Some("x y")
-    assert params.get_cloned("iss") == .Some("https://as.example")
-    assert params.len() == 3
+test "oauth: a challenge's parameters are read as RFC 9110 says, from the Bearer challenge" {
+    let c = bearer_challenge("Basic realm=\"x\", Bearer Scope=\"a b\", error=\"insufficient_scope\", resource_metadata=\"http://localhost:3000/.well-known/oauth-protected-resource\"")
+    assert c.scope == .Some("a b")
+    assert c.error == .Some("insufficient_scope")
+    assert c.resource_metadata == .Some("http://localhost:3000/.well-known/oauth-protected-resource")
+    assert bearer_challenge("Bearer realm=\"a \\\"q\\\" b\"").realm == .Some("a \"q\" b")
 }
 
-test "oauth: a query parameter with a malformed escape is left out, and the others kept" {
-    let params = query_params("http://localhost/cb?error_description=%zz&state=s1&code=%C3%28&iss=i")
-    assert params.get_cloned("error_description") == .None
-    assert params.get_cloned("code") == .None
-    assert params.get_cloned("state") == .Some("s1")
-    assert params.get_cloned("iss") == .Some("i")
+test "oauth: a challenge that doesn't parse counts as none, so well-known discovery is used" {
+    // A remote http:// metadata URL isn't one mcp.oauth accepts.
+    assert bearer_challenge("Bearer resource_metadata=\"http://mcp.internal/.well-known/oauth-protected-resource\"").resource_metadata == .None
+    assert bearer_challenge("").scope == .None
 }
 
-test "oauth: a URL without a query has no parameters" {
-    assert query_params("http://localhost/cb").len() == 0
-    assert query_params("http://localhost/cb?").len() == 0
+test "oauth: a callback with a malformed escape is refused as a whole" {
+    assert (try mcp.oauth.validate_callback("http://localhost/cb?error_description=%zz&state=s1&code=c&iss=i", "s1", "i", true)).is_err()
+    assert (try mcp.oauth.validate_callback("http://localhost:3000/callback?code=a%2Bb&state=s1&iss=https%3A%2F%2Fas.example#code=other", "s1", "https://as.example", true)) is .Ok(.Authorized { code: "a+b", .. })
 }

@@ -143,8 +143,9 @@ priv struct Hook {
     url: str
     name: str
     arguments: std.json.Value
-    secret: Vec<u8>
-    previous: Vec<u8> = []
+    /// `whsec_` text, as the client sent it.
+    secret: str
+    previous: str = ""
     /// Until when (wall ms) `previous` still signs.
     previous_until: u64 = 0
     /// When it expires (wall ms).
@@ -187,7 +188,7 @@ priv struct HookState {
 /// A piece of work a worker took.
 priv enum HookJob {
     Check { id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, client: str, position: Option<str> }
-    Post { id: str, generation: u64, url: str, secrets: Vec<Vec<u8>>, message: Outgoing }
+    Post { id: str, generation: u64, url: str, secrets: Vec<str>, message: Outgoing }
 }
 
 /// How a POST went.
@@ -198,10 +199,12 @@ priv enum PostOutcome {
     Refused { status: u16 }
     /// Why it failed.
     Failed { reason: mcp.events.WebhookErrorCategory }
+    /// It couldn't be signed, so it wasn't sent.
+    Unsigned { detail: str }
 }
 
 /// Webhook delivery with subscriptions in memory.
-pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
+pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } {
     let state: std.sync.Shared<std.sync.Mutex<HookState>> = std.sync.Shared.new_mutex<HookState>(HookState {})
 
     fn enabled() -> bool { true }
@@ -267,7 +270,7 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
 }
 
 /// `events/subscribe`: refreshes the caller's live subscription, or makes a new one.
-priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, params: std.json.Value, caller: mcpx.WebhookCaller) -> str needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { jsonrpc.RpcError } {
+priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, params: std.json.Value, caller: mcpx.WebhookCaller) -> str needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } fails { jsonrpc.RpcError } {
     {
         let owner = mcpx.webhook_owner(config, caller)?
         let sub = mcpx.subscription_of(params)?
@@ -278,7 +281,10 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
         let url = (delivery.get_view("url") ?? std.json.Value.Null).as_str() ?? fail jsonrpc.RpcError.invalid_params("delivery.url is required")
         mcpx.check_callback_url(url, config.allow_http)?
         let secret_text = (delivery.get_view("secret") ?? std.json.Value.Null).as_str() ?? fail jsonrpc.RpcError.invalid_params("delivery.secret is required")
-        let secret = mcpx.parse_webhook_secret(secret_text)?
+        mcp.events.validate_webhook_secret(secret_text) catch {
+            e => fail jsonrpc.RpcError.invalid_params("delivery.secret: ${e.message}")
+        }
+        let secret = secret_text.clone()
         let t = mcpx.event_type(sub.name) ?? fail mcpx.EventError.NotFound.rpc()
         if !t.offers(.Webhook) { fail mcpx.EventError.Unsupported { feature: "deliveryMode", value: "webhook" }.rpc() }
         let valid = try mcpx.Events.validate(sub.name, sub.arguments)
@@ -292,19 +298,19 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
         // A live subscription: refresh it.
         let existing = std.sync.Shared.with_mutex(state) { mut s =>
             match s.hooks.get_view(id) {
-                .Some(h) => Option<(Vec<u8>, bool)>.Some((h.secret.clone(), h.active)),
-                .None => Option<(Vec<u8>, bool)>.None,
+                .Some(h) => Option<(str, bool)>.Some((h.secret.clone(), h.active)),
+                .None => Option<(str, bool)>.None,
             }
         }
         if existing is .Some((current, _)) {
             // Anyone can refresh an anonymous subscription: its endpoint must accept a new secret.
-            if anonymous && !std.crypto.ct_eq(current.view_of(), secret.view_of()) {
+            if anonymous && !std.crypto.ct_eq(current, secret) {
                 mcpx.handshake(config, state, id, url, secret)?
             }
             let refreshed = std.sync.Shared.with_mutex(state) { mut s =>
                 let .Some(h) = s.hooks.remove(id) else { return Option<str>.None }
                 let was_active = h.active
-                if !std.crypto.ct_eq(h.secret.view_of(), secret.view_of()) {
+                if !std.crypto.ct_eq(h.secret, secret) {
                     h.previous = h.secret.clone()
                     h.previous_until = now + config.secret_grace_ms
                     h.secret = secret.clone()
@@ -439,15 +445,6 @@ pub fn mcpx.check_callback_url(url: str, allow_http: bool) fails { jsonrpc.RpcEr
     }
 }
 
-/// The bytes of a Standard Webhooks secret: `whsec_` and the base64 of 24 to 64 bytes.
-pub fn mcpx.parse_webhook_secret(text: str) -> Vec<u8> fails { jsonrpc.RpcError } {
-    if !text.starts_with("whsec_") { fail jsonrpc.RpcError.invalid_params("delivery.secret must be whsec_ followed by base64") }
-    let raw = std.bytes.of_str(text[6..text.len()])
-    let bytes = (try std.enc.base64_decode_vec(raw.view_of(), .Standard)).ok() ?? fail jsonrpc.RpcError.invalid_params("delivery.secret must be whsec_ followed by base64")
-    if bytes.len() < 24 || bytes.len() > 64 { fail jsonrpc.RpcError.invalid_params("delivery.secret must hold 24 to 64 bytes") }
-    bytes
-}
-
 /// The lifetime granted (ms) for a subscribe's `ttlMs`: absent is the default, a number is
 /// clamped to the bounds, and `null` (no expiry) gets the longest, since subscriptions aren't
 /// kept across restarts.
@@ -494,15 +491,11 @@ pub fn mcpx.webhook_id(owner: str, url: str, name: str, arguments: std.json.Valu
     "sub_${std.enc.hex_32(digest)[0..32]}"
 }
 
-/// The `webhook-signature` header: `v1,` and the base64 HMAC-SHA256 of `id.timestamp.body` with
-/// each secret, space-separated.
-pub fn mcpx.webhook_signature(secrets: Vec<Vec<u8>>, id: str, timestamp: u64, body: str) -> str {
-    let signed = std.bytes.of_str("${id}.${timestamp}.${body}")
+/// The `webhook-signature` header: `mcp.events.sign_webhook` with each secret, space-separated
+/// (the current secret, and the one it replaced during `secret_grace_ms`).
+priv fn mcpx.webhook_signature(secrets: Vec<str>, id: str, timestamp: u64, body: str) -> str needs { crypto.Crypto } fails { mcp.events.Error, crypto.Error } {
     let parts: Vec<str> = []
-    for s in secrets {
-        let mac = std.crypto.hmac_sha256(s.view_of(), signed.view_of())
-        parts.push("v1,${std.enc.base64_str(mac.to_vec().view_of(), .Standard)}")
-    }
+    for s in secrets { parts.push(mcp.events.sign_webhook(s, id, timestamp.to_i64(), body)?) }
     std.text.join(parts, " ")
 }
 
@@ -543,7 +536,7 @@ priv fn mcpx.delivery_status(h: Hook, active: bool) -> str {
 
 /// Proves the endpoint at `url` wants deliveries: POSTs a `verification` envelope signed with
 /// `secret` and expects its challenge echoed. Fails `CallbackEndpointError` otherwise.
-priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: Vec<u8>) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { jsonrpc.RpcError } {
+priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: str) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } fails { jsonrpc.RpcError } {
     let host = match try std.url.parse(url) {
         .Ok(u) => u.host.clone(),
         .Err(_) => "",
@@ -572,13 +565,14 @@ priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sy
         },
         .Refused { .. } => "http_4xx",
         .Failed { reason } => reason.to_str(),
+        .Unsigned { detail } => fail jsonrpc.RpcError.internal_error("can't sign the verification: ${detail}"),
     }
     fail jsonrpc.RpcError { code: mcp.events.ERROR_CALLBACK_ENDPOINT, message: "CallbackEndpointError", data: .Some("{\"reason\":${std.json.encode(reason)}}") }
 }
 
 /// POSTs `body` to `url`, signed with `secrets`, without following redirects, and with the
 /// target's address checked at connection time.
-priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str, kind: str, attempt: u64) -> PostOutcome needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
+priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<str>, webhook_id: str, body: str, kind: str, attempt: u64) -> PostOutcome needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } {
     let started = std.sys.Clock.now()
     let outcome = mcpx.post_webhook_once(config, url, id, secrets, webhook_id, body)
     let ms = (std.sys.Clock.now() - started) / 1_000_000
@@ -586,20 +580,25 @@ priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets
         .Accepted { .. } => (std.log.Level.Info, "accepted"),
         .Refused { status } => (std.log.Level.Warn, "refused ${status}"),
         .Failed { reason } => (std.log.Level.Warn, reason.to_str()),
+        .Unsigned { detail } => (std.log.Level.Error, "unsigned: ${detail}"),
     }
     std.Log.log(level, "mcpx.webhooks", "Webhook POST", [.Str("subscription_id", id), .Str("webhook_id", webhook_id), .Str("kind", kind), .Uint("attempt", attempt), .Str("url", mcpx.url_shown(url)), .Str("outcome", result), .Uint("bytes", body.len()), .Uint("duration_ms", ms)])
     outcome
 }
 
-priv fn mcpx.post_webhook_once(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str) -> PostOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
+priv fn mcpx.post_webhook_once(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<str>, webhook_id: str, body: str) -> PostOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } {
     let timestamp = mcpx.wall_ms() / 1_000
+    let signature = mcpx.webhook_signature(secrets, webhook_id, timestamp, body) catch {
+        mcp.events.Error { message, .. } => return .Unsigned { detail: message },
+        e => return .Unsigned { detail: "$e" },
+    }
     let t = config.delivery_timeout_ms
     let req = http.ClientRequest.post(url).with_text_body(body).with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
     let headers = [
         ("Content-Type", "application/json"),
         ("webhook-id", webhook_id.clone()),
         ("webhook-timestamp", "${timestamp}"),
-        ("webhook-signature", mcpx.webhook_signature(secrets, webhook_id, timestamp, body)),
+        ("webhook-signature", signature),
         ("X-MCP-Subscription-Id", id.clone()),
     ]
     for (n, v) in headers {
@@ -670,7 +669,7 @@ priv fn mcpx.take_job(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
         let job = if h.queue.is_empty() {
             HookJob.Check { id: id.clone(), generation: h.generation, name: h.name.clone(), arguments: h.arguments.clone(), principal: h.principal.clone(), client: h.client.clone(), position: h.position.clone() }
         } else {
-            let secrets: Vec<Vec<u8>> = [h.secret.clone()]
+            let secrets: Vec<str> = [h.secret.clone()]
             if !h.previous.is_empty() && h.previous_until > wall { secrets.push(h.previous.clone()) }
             HookJob.Post { id: id.clone(), generation: h.generation, url: h.url.clone(), secrets, message: h.queue[0].clone() }
         }
@@ -680,13 +679,13 @@ priv fn mcpx.take_job(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
 }
 
 /// Checks a subscription's event type and queues what it found.
-priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, client: str, position: Option<str>) needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
+priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, client: str, position: Option<str>) needs { mcpx.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } {
     let got = try mcpx.read_events(mcpx.EventRequest { name: name.clone(), arguments: arguments.clone(), cursor: position.clone(), principal: principal.clone(), client: client.clone() })
     let ended = std.sync.Shared.with_mutex(state) { mut s =>
-        let .Some(h) = s.hooks.remove(id) else { return Option<(str, Vec<Vec<u8>>, jsonrpc.RpcError)>.None }
+        let .Some(h) = s.hooks.remove(id) else { return Option<(str, Vec<str>, jsonrpc.RpcError)>.None }
         if h.generation != generation {
             s.hooks.insert(id.clone(), h)
-            return Option<(str, Vec<Vec<u8>>, jsonrpc.RpcError)>.None
+            return Option<(str, Vec<str>, jsonrpc.RpcError)>.None
         }
         h.busy = false
         let now = std.sys.Clock.now()
@@ -709,15 +708,15 @@ priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sy
             .Err(e) => {
                 if !e.recoverable() {
                     // The subscription ends, then the endpoint is told (ChatGPT takes no envelope).
-                    if h.chatgpt { return Option<(str, Vec<Vec<u8>>, jsonrpc.RpcError)>.None }
-                    return Option<(str, Vec<Vec<u8>>, jsonrpc.RpcError)>.Some((h.url.clone(), [h.secret.clone()], e.rpc()))
+                    if h.chatgpt { return Option<(str, Vec<str>, jsonrpc.RpcError)>.None }
+                    return Option<(str, Vec<str>, jsonrpc.RpcError)>.Some((h.url.clone(), [h.secret.clone()], e.rpc()))
                 }
                 std.Log.log(.Warn, "mcpx.webhooks", "Webhook check failed, checking again later", [.Str("subscription_id", id), .Str("error", e.rpc().message)])
                 h.next_check = now + h.check_ms * 1_000_000
             },
         }
         s.hooks.insert(id.clone(), h)
-        Option<(str, Vec<Vec<u8>>, jsonrpc.RpcError)>.None
+        Option<(str, Vec<str>, jsonrpc.RpcError)>.None
     }
     if ended is .Some((url, secrets, e)) {
         let body = "{\"type\":\"terminated\",\"error\":${mcpx.error_json(e)}}"
@@ -727,7 +726,7 @@ priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sy
 }
 
 /// POSTs a subscription's next message and records how it went.
-priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, url: str, secrets: Vec<Vec<u8>>, message: Outgoing) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
+priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, url: str, secrets: Vec<str>, message: Outgoing) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } {
     let outcome = mcpx.post_webhook(config, url, id, secrets, message.webhook_id, message.body, message.kind, message.attempts + 1)
     let wall = mcpx.wall_ms()
     std.sync.Shared.with_mutex(state) { mut s =>
@@ -755,6 +754,7 @@ priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
                 true
             },
             .Refused { .. } => true,
+            .Unsigned { .. } => true,
             .Failed { reason } => {
                 h.last_error = reason.to_str()
                 if h.failed_since.is_empty() { h.failed_since = std.time.format_rfc3339(std.time.Timestamp { ns: (wall * 1_000_000).to_i64() }) }
