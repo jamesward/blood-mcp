@@ -7,7 +7,7 @@ namespace mcpx
 pub struct mcpx.EventDescriptor {
     pub name: str
     pub description: str = ""
-    pub delivery: Vec<mcpx.Delivery> = []
+    pub delivery: Vec<mcp.events.DeliveryMode> = []
     /// JSON text.
     pub input_schema: str = "{}"
     pub payload_schema: str = "{}"
@@ -67,16 +67,12 @@ pub fn mcpx.Client.list_events(mut c: mcpx.Client) -> Vec<mcpx.EventDescriptor> 
         let list = r.get_view("events") ?? fail mcpx.ClientError.Protocol { detail: "events/list has no events" }
         for i in 0..list.len() {
             let e = list.at_view(i) ?? std.json.Value.Null
-            let modes: Vec<mcpx.Delivery> = []
+            let modes: Vec<mcp.events.DeliveryMode> = []
             let d = e.get_view("delivery") ?? std.json.Value.Null
             for j in 0..d.len() {
                 // A mode this client doesn't know is skipped: the extension may add more.
-                match (d.at_view(j) ?? std.json.Value.Null).as_str() ?? "" {
-                    "poll" => modes.push(mcpx.Delivery.Poll),
-                    "push" => modes.push(mcpx.Delivery.Push),
-                    "webhook" => modes.push(mcpx.Delivery.Webhook),
-                    _ => (),
-                }
+                let mode = mcp.events.DeliveryMode.parse((d.at_view(j) ?? std.json.Value.Null).as_str() ?? "")
+                if !(mode is .Other { .. }) { modes.push(mode) }
             }
             out.push(mcpx.EventDescriptor {
                 name: (e.get_view("name") ?? std.json.Value.Null).as_str() ?? "",
@@ -231,7 +227,7 @@ pub fn mcpx.new_webhook_secret() -> str needs { std.sys.Random } {
 /// How `follow_events` receives a subscription's events.
 pub struct mcpx.FollowOptions {
     /// Force a delivery mode; `None` takes push when offered, else poll.
-    pub delivery: Option<mcpx.Delivery> = .None
+    pub delivery: Option<mcp.events.DeliveryMode> = .None
     /// Where to start; `None` is now.
     pub cursor: Option<str> = .None
     /// The heartbeat interval to suggest on push.
@@ -253,12 +249,12 @@ pub fn mcpx.Client.follow_events(mut c: mcpx.Client, name: str, args: std.json.V
     } else { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcp.events.ERROR_NOT_FOUND, message: "Unknown event type", data: .Some("{\"kind\":\"event\"}") } } }
     let push = match options.delivery {
         .Some(m) => {
-            if !t.delivery.contains(m) || m is .Webhook { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcp.events.ERROR_UNSUPPORTED, message: "Unsupported", data: .Some("{\"feature\":\"deliveryMode\",\"value\":\"${m.wire()}\"}") } } }
+            if !t.delivery.contains(m) || m is .Webhook { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcp.events.ERROR_UNSUPPORTED, message: "Unsupported", data: .Some("{\"feature\":\"deliveryMode\",\"value\":\"${m.to_str()}\"}") } } }
             m is .Push
         },
-        .None => t.delivery.contains(mcpx.Delivery.Push),
+        .None => t.delivery.contains(mcp.events.DeliveryMode.Push),
     }
-    if !push && !t.delivery.contains(mcpx.Delivery.Poll) { fail mcpx.ClientError.Protocol { detail: "${name} offers neither push nor poll" } }
+    if !push && !t.delivery.contains(mcp.events.DeliveryMode.Poll) { fail mcpx.ClientError.Protocol { detail: "${name} offers neither push nor poll" } }
     let cursor = options.cursor.clone()
     let seen: Vec<str> = []
     let stop = false

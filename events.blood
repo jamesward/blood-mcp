@@ -15,26 +15,6 @@ namespace mcpx
 /// sets no `maxEvents`.
 pub const mcpx.DEFAULT_MAX_EVENTS: u64 = 100
 
-/// How a client can receive an event type's events.
-@derive(Copy, Eq, std.Show)
-pub enum mcpx.Delivery {
-    /// `events/poll`: request and response, no server state.
-    Poll
-    /// `events/stream`: a long-lived request whose response carries the events.
-    Push
-    /// `events/subscribe`: the server POSTs the events to a callback URL.
-    Webhook
-}
-
-/// The mode's name on the wire.
-pub fn mcpx.Delivery.wire(d: mcpx.Delivery) -> str {
-    match d {
-        .Poll => "poll",
-        .Push => "push",
-        .Webhook => "webhook",
-    }
-}
-
 /// An event type a server offers: an entry of `events/list`.
 pub struct mcpx.EventType {
     /// Such as `incident.created`.
@@ -46,7 +26,7 @@ pub struct mcpx.EventType {
     /// JSON Schema of each event's `data` (JSON text).
     pub payload_schema: str = "{\"type\":\"object\"}"
     /// The modes it offers. Webhook is offered only when the server has webhooks set up.
-    pub delivery: Vec<mcpx.Delivery> = [mcpx.Delivery.Poll, mcpx.Delivery.Push, mcpx.Delivery.Webhook]
+    pub delivery: Vec<mcp.events.DeliveryMode> = [mcp.events.DeliveryMode.Poll, mcp.events.DeliveryMode.Push, mcp.events.DeliveryMode.Webhook]
     /// How long a poll client is told to wait before polling again (`nextPollMs`).
     pub poll_ms: u64 = 30_000
     /// How often a push stream or webhook subscription checks for new events.
@@ -56,7 +36,7 @@ pub struct mcpx.EventType {
 }
 
 /// Whether `t` offers delivery mode `d`.
-pub fn mcpx.EventType.offers(t: mcpx.EventType, d: mcpx.Delivery) -> bool {
+pub fn mcpx.EventType.offers(t: mcpx.EventType, d: mcp.events.DeliveryMode) -> bool {
     for m in t.delivery {
         if m == d { return true }
     }
@@ -297,17 +277,18 @@ priv fn mcpx.optional_u64(params: std.json.Value, key: str) -> Option<u64> fails
 }
 
 /// The event type a request names, offering `mode`: `NotFound` or `Unsupported` otherwise.
-pub fn mcpx.event_for(name: str, mode: mcpx.Delivery) -> mcpx.EventType needs { mcpx.Events } fails { mcpx.EventError } {
+pub fn mcpx.event_for(name: str, mode: mcp.events.DeliveryMode) -> mcpx.EventType needs { mcpx.Events } fails { mcpx.EventError } {
     let t = mcpx.event_type(name) ?? fail mcpx.EventError.NotFound
-    if !t.offers(mode) { fail mcpx.EventError.Unsupported { feature: "deliveryMode", value: mode.wire() } }
+    if !t.offers(mode) { fail mcpx.EventError.Unsupported { feature: "deliveryMode", value: mode.to_str() } }
     t
 }
 
 /// An event type's descriptor as `events/list` lists it, offering `modes`.
-pub fn mcpx.descriptor_json(t: mcpx.EventType, modes: Vec<mcpx.Delivery>) -> str {
+pub fn mcpx.descriptor_json(t: mcpx.EventType, modes: Vec<mcp.events.DeliveryMode>) -> str {
     let out = "{\"name\":${std.json.encode(t.name)}"
-    if !t.description.is_empty() { out.push(",\"description\":${std.json.encode(t.description)}") }
-    let wire = modes.map { m => std.json.encode(m.wire()) }
+    // Always written: SEP-3415 clients (mcp.events.decode_list) skip an event type without one.
+    out.push(",\"description\":${std.json.encode(t.description)}")
+    let wire = modes.map { m => std.json.encode(m.to_str()) }
     out.push(",\"delivery\":[${std.text.join(wire, ",")}],\"inputSchema\":${t.input_schema},\"payloadSchema\":${t.payload_schema}")
     if !t.meta.is_empty() { out.push(",\"_meta\":${t.meta}") }
     out.push("}")
@@ -315,11 +296,13 @@ pub fn mcpx.descriptor_json(t: mcpx.EventType, modes: Vec<mcpx.Delivery>) -> str
 }
 
 /// The modes `t` offers on this server: webhook only when `webhooks` is on.
-pub fn mcpx.offered_modes(t: mcpx.EventType, webhooks: bool) -> Vec<mcpx.Delivery> {
-    let out: Vec<mcpx.Delivery> = []
+pub fn mcpx.offered_modes(t: mcpx.EventType, webhooks: bool) -> Vec<mcp.events.DeliveryMode> {
+    let out: Vec<mcp.events.DeliveryMode> = []
     for m in t.delivery {
         if m is .Webhook && !webhooks { continue }
-        if !out.contains(m) { out.push(m) }
+        // A mode this server doesn't know isn't one it can serve.
+        if m is .Other { .. } { continue }
+        if !out.contains(m) { out.push(m.clone()) }
     }
     out
 }
@@ -331,7 +314,7 @@ priv fn mcpx.events_list(webhooks: bool, chatgpt: bool) -> str needs { mcpx.Even
     let listed: Vec<str> = []
     for t in mcpx.Events.list() {
         let modes = mcpx.offered_modes(t, webhooks)
-        if chatgpt { modes = if modes.contains(mcpx.Delivery.Webhook) { [mcpx.Delivery.Webhook] } else { [] } }
+        if chatgpt { modes = if modes.contains(mcp.events.DeliveryMode.Webhook) { [mcp.events.DeliveryMode.Webhook] } else { [] } }
         if modes.is_empty() { continue }
         listed.push(mcpx.descriptor_json(t, modes))
     }

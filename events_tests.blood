@@ -230,3 +230,11 @@ test "events: an invalid push subscription is answered at once, with no stream" 
         assert mismatch.body.contains("\"code\":-32020")
     }
 }
+
+test "events: an event type without a description is still one an mcp.events client reads" {
+    let t = mcpx.EventType { name: "x.happened", input_schema: "{\"type\":\"object\"}", payload_schema: "{\"type\":\"object\"}" }
+    let list = "{\"events\":[${mcpx.descriptor_json(t, [.Poll])}]}"
+    let page = mcp.events.decode_list(mcp.JsonValue.parse(list)?)?
+    assert page.events.len() == 1
+    assert page.skipped.is_empty()
+}

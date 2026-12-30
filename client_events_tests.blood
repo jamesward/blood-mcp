@@ -6,7 +6,7 @@ priv fn events_session(port: u16, hook_url: str) -> Vec<str> needs { mcpx.Client
     defer c.close()
     let out: Vec<str> = ["has ${c.has_events()}"]
     for d in c.list_events()? {
-        out.push("type ${d.name} ${std.text.join(d.delivery.map { m => m.wire() }, ",")}")
+        out.push("type ${d.name} ${std.text.join(d.delivery.map { m => m.to_str() }, ",")}")
     }
     let args = std.json.Value.parse("{\"every_ms\":100}") ?? std.json.Value.Null
     let start = c.poll_events("clock.tick", args, .None, 0)?
@@ -39,7 +39,7 @@ priv fn events_session(port: u16, hook_url: str) -> Vec<str> needs { mcpx.Client
     })?
     out.push("follow push resumed ${followed[0] == ticks[0] + 1}")
     let polled: Vec<u64> = []
-    c.follow_events("clock.tick", args, mcpx.FollowOptions { delivery: .Some(mcpx.Delivery.Poll), cursor: .Some("${ticks[0]}"), poll_floor_ms: 100 }, { sig =>
+    c.follow_events("clock.tick", args, mcpx.FollowOptions { delivery: .Some(mcp.events.DeliveryMode.Poll), cursor: .Some("${ticks[0]}"), poll_floor_ms: 100 }, { sig =>
         if sig is .Event { occurrence } { polled.push(std.num.parse_u64(occurrence.event_id) ?? 0) }
         polled.len() < 2
     })?
