@@ -8,8 +8,9 @@ and Streamable HTTP, the Tasks, Skills and MCP Apps extensions, and authorizatio
 
 > Blood is pre-alpha, and so is this library.
 
-Blood ships the core of an MCP server for one client, `pkg/mcp`. This package, `mcpx`, adds
-what that leaves out, on top of it and of `pkg/jsonrpc`:
+Blood ships the sans-I/O core of MCP, `pkg/mcp` (a server session for one client, and
+`mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.skills` and `mcp.tasks`). This package,
+`mcpx`, adds what those leave out, on top of them and of `pkg/jsonrpc`:
 
 - Streamable HTTP, sessions, and many clients at once.
 - Tools, resources and prompts as layers, and `@derive(mcpx.ToolService)`.
@@ -17,8 +18,9 @@ what that leaves out, on top of it and of `pkg/jsonrpc`:
 - Authorization, a client, and the Tasks, Skills, MCP Apps and Events extensions.
 
 A name that starts with `mcp.` or `jsonrpc.` is Blood's: `mcp.Implementation`, `mcp.Prompt`,
-`mcp.Resource.Template`, `mcp.Tool.Annotations`, `mcp.LogLevel`, `mcp.Version` and
-`jsonrpc.RpcError`. A server that only needs tools over stdio for one client can use
+`mcp.Resource.Template`, `mcp.Tool.Annotations`, `mcp.LogLevel`, `mcp.Version`,
+`mcp.SubscriptionFilter`, `mcp.events.DeliveryMode` and `jsonrpc.RpcError`; webhook receivers
+check deliveries with `mcp.events.verify_webhook`. A server that only needs tools over stdio for one client can use
 `pkg/mcp` alone. The types with a `_meta` (`mcpx.Tool`, `mcpx.Resource`, results and their
 contents) are this package's, because the extensions put their data there.
 
@@ -602,7 +604,9 @@ Provide `mcpx.Webhooks.Memory(config)` instead of `mcpx.Webhooks.None` and the s
 Webhooks secret (`whsec_` and the base64 of 24 to 64 bytes), and the server POSTs each event
 to it, signed (`webhook-id`, `webhook-timestamp`, `webhook-signature`), with
 `X-MCP-Subscription-Id`. `mcpx.serve_http` runs the deliveries on `config.workers` workers of
-its own.
+its own. The deliveries need a `tls.Tls` layer, such as `tls.Unaudited`: provide it once, at
+`main` or the test's root, in or around the `provide` that holds `mcpx.Webhooks.Memory`, and a
+`crypto.Crypto` layer, such as `crypto.Unaudited`, to sign them (`mcp.events.sign_webhook`).
 
 ```blood
 let config = mcpx.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
@@ -686,8 +690,9 @@ dropped, drops repeated event ids, and fails with the server's error when the su
 terminated. `FollowOptions.delivery` forces a mode and `cursor` resumes. The protocol's own
 requests are `list_events`, `poll_events`, `stream_events`, `subscribe_webhook` and
 `unsubscribe_webhook`. A webhook receiver checks each delivery with
-`mcpx.verify_webhook(secret, mcpx.WebhookDelivery { id, timestamp, signature, body }, now_s)`, and
-`mcpx.new_webhook_secret()` makes a secret.
+`mcp.events.verify_webhook(secret, mcp.events.WebhookHeaders { id, timestamp, signature }, body, now_s)`
+(it `needs { crypto.Crypto }`, such as `crypto.Unaudited`), and `mcpx.new_webhook_secret()`
+makes a secret.
 
 ## Authorization
 
@@ -710,6 +715,10 @@ request needs a bearer token. Provide an `mcpx.TokenVerifier`:
   round trip; nothing is cached.
 - `mcpx.TokenVerifier.Static(tokens)` accepts a fixed list of tokens, each with its
   `mcpx.Principal`.
+
+`Jwt` with `jose.KeySet.Remote`, and `Introspection`, reach the authorization server over
+HTTPS, so they need a `tls.Tls` layer, such as `tls.Unaudited`, provided once at `main` around
+the `provide` that holds them.
 
 ```blood
 let auth = mcpx.AuthConfig {
@@ -808,7 +817,8 @@ let result = c.call_tool("greet", std.json.Value.parse("{\"name\":\"Blood\"}") ?
 ```
 
 The client `needs { mcpx.ClientIo }`: `std.sys.Host`, `std.tasks.Tasks`, an `mcpx.InputHandler`,
-`http.DnsLookup`, and `http.TlsNone` (or `http.tls.Live` for `https://`).
+`http.DnsLookup`, and `http.TlsNone` (or, for `https://`, `http.tls.Live` with a `tls.Tls` layer
+such as `tls.Unaudited`, provided once at `main`).
 
 - **Lists** (`list_tools`, `list_resources`, `list_prompts`, `list_resource_templates`) follow
   `nextCursor` across pages. A tool whose `inputSchema` isn't an object, or whose

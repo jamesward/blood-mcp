@@ -26,7 +26,7 @@ pub layer mcpx.conformance.Events: mcpx.Events needs { std.sys.Clock } {
             mcpx.EventType { name: "clock.tick", description: "Fires every second", input_schema: mcpx.conformance.TickArgs.json_schema().encode(), payload_schema: mcpx.conformance.Tick.json_schema().encode(), poll_ms: 1_000, check_ms: 200 },
             mcpx.EventType { name: "test.flaky", description: "Fails after its first read", check_ms: 200 },
             mcpx.EventType { name: "test.revoked", description: "Refuses after its first read", check_ms: 200 },
-            mcpx.EventType { name: "test.push_only", description: "Push alone", delivery: [mcpx.Delivery.Push], check_ms: 200 },
+            mcpx.EventType { name: "test.push_only", description: "Push alone", delivery: [mcp.events.DeliveryMode.Push], check_ms: 200 },
         ]
     }
     fn validate(name: str, arguments: std.json.Value) fails { mcpx.EventError } {

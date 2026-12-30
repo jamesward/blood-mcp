@@ -42,7 +42,7 @@ pub struct mcpx.EventsClient {
 /// The client of a request whose capabilities are `capabilities` (JSON text).
 pub fn mcpx.events_client(capabilities: str, name: str, user_agent: str, modern: bool) -> mcpx.EventsClient {
     let caps = std.json.Value.parse(capabilities) ?? std.json.Value.Null
-    let declares = (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcpx.EVENTS_EXTENSION).is_some()
+    let declares = (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcp.events.EXTENSION_ID).is_some()
     mcpx.EventsClient { name: name.clone(), user_agent: user_agent.clone(), declares, modern }
 }
 
@@ -70,13 +70,7 @@ pub fn mcpx.offers_events(server: mcpx.Server, c: mcpx.EventsClient) -> bool {
     c.modern || mcpx.chatgpt_dialect(server, c)
 }
 
-/// Whether `id` may be a `webhook-id`: 1 to 200 ASCII letters, digits, `_` and `-`.
+/// Whether `id` may be a `webhook-id`: `mcp.events.is_valid_webhook_id`, and at most 200 bytes.
 pub fn mcpx.header_safe_id(id: str) -> bool {
-    if id.is_empty() || id.len() > 200 { return false }
-    for i in 0..id.len() {
-        let b = id.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-        if !ok { return false }
-    }
-    true
+    id.len() <= 200 && mcp.events.is_valid_webhook_id(id)
 }

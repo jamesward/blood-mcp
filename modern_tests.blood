@@ -135,8 +135,8 @@ test "modern: a listen stream is acknowledged first and gets only what it asked 
         let stream = mcpx.Sessions.open_stream("", .Detached)
         let caps = std.json.Value.parse(mcpx.capabilities(mcpx.conformance.server()))?
         let asked = std.json.Value.parse("{\"promptsListChanged\":true,\"resourceSubscriptions\":[\"test://watched-resource\"]}")?
-        let filter = mcpx.agreed_filter(mcpx.conformance.server(), asked, caps)
-        assert mcpx.filter_json(filter) == "{\"promptsListChanged\":true,\"resourceSubscriptions\":[\"test://watched-resource\"]}"
+        let filter = mcpx.agreed_filter(mcpx.conformance.server(), asked, caps)?
+        assert filter_json(filter)? == "{\"promptsListChanged\":true,\"resourceSubscriptions\":[\"test://watched-resource\"]}"
         mcpx.Sessions.add_listener(stream, "9", filter)
         mcpx.notify_change(.ToolsList)
         mcpx.notify_change(.PromptsList)
@@ -193,5 +193,15 @@ test "tasks: a tool that requires a task refuses a client without the extension"
         assert r.status == 400
         assert r.body.contains("\"code\":-32021")
         assert r.body.contains("io.modelcontextprotocol/tasks")
+    }
+}
+
+test "modern: a listen filter that doesn't decode is refused, not cut down" {
+    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        let caps = std.json.Value.parse(mcpx.capabilities(mcpx.conformance.server()))?
+        for bad in ["{\"toolsListChanged\":\"yes\"}", "{\"resourceSubscriptions\":[1]}", "{\"taskIds\":[\"\"]}"] {
+            let asked = std.json.Value.parse(bad)?
+            assert (try mcpx.agreed_filter(mcpx.conformance.server(), asked, caps)) is .Err(jsonrpc.RpcError { code: -32602, .. })
+        }
     }
 }

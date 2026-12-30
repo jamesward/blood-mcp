@@ -91,11 +91,11 @@ pub fn mcpx.capabilities_for(server: mcpx.Server, client: mcpx.EventsClient) -> 
     if has_resources { parts.push("\"resources\":{\"subscribe\":true,\"listChanged\":${lc}}") }
     if mcpx.Tools.list().len() > 0 { parts.push("\"tools\":{\"listChanged\":${lc}}") }
     let extensions: Vec<str> = []
-    if server.tasks { extensions.push("\"${mcpx.TASKS_EXTENSION}\":{}") }
-    if !server.skills.is_empty() { extensions.push("\"${mcpx.SKILLS_EXTENSION}\":{\"directoryRead\":true}") }
+    if server.tasks { extensions.push("\"${mcp.tasks.EXTENSION_ID}\":{}") }
+    if !server.skills.is_empty() { extensions.push("\"${mcp.skills.EXTENSION_ID}\":{\"directoryRead\":true}") }
     if server.apps { extensions.push("\"${mcpx.APPS_EXTENSION}\":{}") }
     let events = mcpx.offers_events(server, client) && mcpx.Events.list().len() > 0
-    if events { extensions.push("\"${mcpx.EVENTS_EXTENSION}\":{}") }
+    if events { extensions.push("\"${mcp.events.EXTENSION_ID}\":{}") }
     if !extensions.is_empty() { parts.push("\"extensions\":{${std.text.join(extensions, ",")}}") }
     if events && mcpx.top_level_events(server, client) { parts.push("\"events\":{}") }
     "{${std.text.join(parts, ",")}}"

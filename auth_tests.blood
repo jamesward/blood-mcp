@@ -170,14 +170,14 @@ test "auth: an introspecting server accepts active tokens and refuses the rest" 
             let as_server = fork { serve_introspection(as_listener) }
             defer std.tasks.Task.cancel(move as_server)
             let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\"}}"
-            let ok = provide { mcpx.Sessions.Memory, mcpx.TokenVerifier.Introspection(good_config), WhoTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
+            let ok = provide { tls.Unaudited, mcpx.Sessions.Memory, mcpx.TokenVerifier.Introspection(good_config), WhoTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
                 try with_auth_server { port =>
                     let init = post(port, bearer("good"), INIT)
                     let session = "Mcp-Session-Id: ${session_of(init)}\r\n"
                     (init.status, post(port, "${bearer("good")}${session}", call), post(port, bearer("stale"), INIT).status)
                 }
             }
-            let refused = provide { mcpx.Sessions.Memory, mcpx.TokenVerifier.Introspection(wrong_config), WhoTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
+            let refused = provide { tls.Unaudited, mcpx.Sessions.Memory, mcpx.TokenVerifier.Introspection(wrong_config), WhoTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
                 try with_auth_server { port => post(port, bearer("good"), INIT).status }
             }
             (ok, refused)

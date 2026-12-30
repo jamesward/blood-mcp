@@ -6,7 +6,7 @@ priv fn events_session(port: u16, hook_url: str) -> Vec<str> needs { mcpx.Client
     defer c.close()
     let out: Vec<str> = ["has ${c.has_events()}"]
     for d in c.list_events()? {
-        out.push("type ${d.name} ${std.text.join(d.delivery.map { m => m.wire() }, ",")}")
+        out.push("type ${d.name} ${std.text.join(d.delivery.map { m => m.to_str() }, ",")}")
     }
     let args = std.json.Value.parse("{\"every_ms\":100}") ?? std.json.Value.Null
     let start = c.poll_events("clock.tick", args, .None, 0)?
@@ -39,7 +39,7 @@ priv fn events_session(port: u16, hook_url: str) -> Vec<str> needs { mcpx.Client
     })?
     out.push("follow push resumed ${followed[0] == ticks[0] + 1}")
     let polled: Vec<u64> = []
-    c.follow_events("clock.tick", args, mcpx.FollowOptions { delivery: .Some(mcpx.Delivery.Poll), cursor: .Some("${ticks[0]}"), poll_floor_ms: 100 }, { sig =>
+    c.follow_events("clock.tick", args, mcpx.FollowOptions { delivery: .Some(mcp.events.DeliveryMode.Poll), cursor: .Some("${ticks[0]}"), poll_floor_ms: 100 }, { sig =>
         if sig is .Event { occurrence } { polled.push(std.num.parse_u64(occurrence.event_id) ?? 0) }
         polled.len() < 2
     })?
@@ -61,13 +61,13 @@ priv fn events_session(port: u16, hook_url: str) -> Vec<str> needs { mcpx.Client
 }
 
 test "events client: lists, polls, follows by push and poll, and subscribes a webhook" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(hook_config()), std.Log.Null } {
         let listener = mcpx.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
-        let secret = mcpx.parse_webhook_secret(HOOK_SECRET)?
+        let secret = HOOK_SECRET
         let r = scope {
             let server = fork { mcpx.serve_http(mcpx.conformance.server(), mcpx.HttpConfig { workers: 8 }, listener) }
             defer std.tasks.Task.cancel(move server)
@@ -106,8 +106,15 @@ test "events client: lists, polls, follows by push and poll, and subscribes a we
 test "events client: a delivery verifies with its secret, fresh and unaltered" {
     let sig = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
     let body = "{\"test\": 2432232314}"
-    assert mcpx.verify_webhook(HOOK_SECRET, mcpx.WebhookDelivery { id: "msg_p5jXN8AQM9LWM0D4loKWxJek", timestamp: "1614265330", signature: "v1,bad ${sig}", body: body.clone() }, 1614265330 + 60)
-    assert !mcpx.verify_webhook(HOOK_SECRET, mcpx.WebhookDelivery { id: "msg_p5jXN8AQM9LWM0D4loKWxJek", timestamp: "1614265330", signature: sig.clone(), body: body.clone() }, 1614265330 + 600)
-    assert !mcpx.verify_webhook(HOOK_SECRET, mcpx.WebhookDelivery { id: "msg_p5jXN8AQM9LWM0D4loKWxJek", timestamp: "1614265330", signature: sig.clone(), body: "{\"test\": 2432232315}" }, 1614265330)
-    assert !mcpx.verify_webhook(HOOK_SECRET, mcpx.WebhookDelivery { id: "msg_other", timestamp: "1614265330", signature: sig.clone(), body: body.clone() }, 1614265330)
+    // A receiver checks deliveries with mcp.events.verify_webhook.
+    provide { crypto.Unaudited } {
+        let id = "msg_p5jXN8AQM9LWM0D4loKWxJek"
+        let bytes = std.bytes.of_str(body)
+        assert mcp.events.verify_webhook(HOOK_SECRET, mcp.events.WebhookHeaders { id: id.clone(), timestamp: "1614265330", signature: "v1,bad ${sig}" }, bytes.view_of(), 1614265330 + 60)?
+        assert !mcp.events.verify_webhook(HOOK_SECRET, mcp.events.WebhookHeaders { id: id.clone(), timestamp: "1614265330", signature: sig.clone() }, bytes.view_of(), 1614265330 + 600)?
+        assert !mcp.events.verify_webhook(HOOK_SECRET, mcp.events.WebhookHeaders { id: id.clone(), timestamp: "1614265330", signature: sig.clone() }, std.bytes.of_str("{\"test\": 2432232315}").view_of(), 1614265330)?
+        assert !mcp.events.verify_webhook(HOOK_SECRET, mcp.events.WebhookHeaders { id: "msg_other", timestamp: "1614265330", signature: sig.clone() }, bytes.view_of(), 1614265330)?
+        // A timestamp with a leading zero isn't one.
+        assert !mcp.events.verify_webhook(HOOK_SECRET, mcp.events.WebhookHeaders { id: id.clone(), timestamp: "01614265330", signature: sig.clone() }, bytes.view_of(), 1614265330)?
+    }
 }

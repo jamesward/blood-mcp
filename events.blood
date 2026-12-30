@@ -11,46 +11,9 @@
 /// `check_ms`, sooner while it says `has_more`.
 namespace mcpx
 
-pub const mcpx.EVENTS_EXTENSION: str = "io.modelcontextprotocol/events"
-
-/// SEP-3415's error codes. They are general-purpose: named for reuse across MCP.
-/// `NotFound`: an unknown event name, or no webhook subscription matching the key.
-pub const mcpx.NOT_FOUND: i32 = -32023
-/// `Forbidden`: the principal may not subscribe with these arguments, or lost access.
-pub const mcpx.ACCESS_FORBIDDEN: i32 = -32024
-/// `ResourceExhausted`: a server limit or quota was reached.
-pub const mcpx.RESOURCE_EXHAUSTED: i32 = -32025
-/// `Unsupported`: a well-formed request for something not offered here, such as a delivery mode.
-pub const mcpx.UNSUPPORTED: i32 = -32026
-/// `CallbackEndpointError`: a webhook endpoint failed verification or couldn't be reached.
-pub const mcpx.CALLBACK_ENDPOINT_ERROR: i32 = -32027
-
-/// The `_meta` key that tags a push stream's notifications with its subscription id.
-pub const mcpx.SUBSCRIPTION_ID_META: str = "io.modelcontextprotocol/subscriptionId"
-
 /// The most events one poll, or one check of a push stream or webhook, returns when the client
 /// sets no `maxEvents`.
 pub const mcpx.DEFAULT_MAX_EVENTS: u64 = 100
-
-/// How a client can receive an event type's events.
-@derive(Copy, Eq, std.Show)
-pub enum mcpx.Delivery {
-    /// `events/poll`: request and response, no server state.
-    Poll
-    /// `events/stream`: a long-lived request whose response carries the events.
-    Push
-    /// `events/subscribe`: the server POSTs the events to a callback URL.
-    Webhook
-}
-
-/// The mode's name on the wire.
-pub fn mcpx.Delivery.wire(d: mcpx.Delivery) -> str {
-    match d {
-        .Poll => "poll",
-        .Push => "push",
-        .Webhook => "webhook",
-    }
-}
 
 /// An event type a server offers: an entry of `events/list`.
 pub struct mcpx.EventType {
@@ -63,7 +26,7 @@ pub struct mcpx.EventType {
     /// JSON Schema of each event's `data` (JSON text).
     pub payload_schema: str = "{\"type\":\"object\"}"
     /// The modes it offers. Webhook is offered only when the server has webhooks set up.
-    pub delivery: Vec<mcpx.Delivery> = [mcpx.Delivery.Poll, mcpx.Delivery.Push, mcpx.Delivery.Webhook]
+    pub delivery: Vec<mcp.events.DeliveryMode> = [mcp.events.DeliveryMode.Poll, mcp.events.DeliveryMode.Push, mcp.events.DeliveryMode.Webhook]
     /// How long a poll client is told to wait before polling again (`nextPollMs`).
     pub poll_ms: u64 = 30_000
     /// How often a push stream or webhook subscription checks for new events.
@@ -73,7 +36,7 @@ pub struct mcpx.EventType {
 }
 
 /// Whether `t` offers delivery mode `d`.
-pub fn mcpx.EventType.offers(t: mcpx.EventType, d: mcpx.Delivery) -> bool {
+pub fn mcpx.EventType.offers(t: mcpx.EventType, d: mcp.events.DeliveryMode) -> bool {
     for m in t.delivery {
         if m == d { return true }
     }
@@ -147,15 +110,15 @@ pub enum mcpx.EventError {
 pub fn mcpx.EventError.rpc(e: mcpx.EventError) -> jsonrpc.RpcError {
     match e.clone() {
         .InvalidParams { message } => jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message },
-        .NotFound => jsonrpc.RpcError { code: mcpx.NOT_FOUND, message: "Unknown event type", data: .Some("{\"kind\":\"event\"}") },
-        .Forbidden { reason } => jsonrpc.RpcError { code: mcpx.ACCESS_FORBIDDEN, message: "Forbidden", data: .Some("{\"reason\":${std.json.encode(reason)}}") },
+        .NotFound => jsonrpc.RpcError { code: mcp.events.ERROR_NOT_FOUND, message: "Unknown event type", data: .Some("{\"kind\":\"event\"}") },
+        .Forbidden { reason } => jsonrpc.RpcError { code: mcp.events.ERROR_FORBIDDEN, message: "Forbidden", data: .Some("{\"reason\":${std.json.encode(reason)}}") },
         .ResourceExhausted { limit, max } => {
             let data = if max > 0 { "{\"limit\":${std.json.encode(limit)},\"max\":${max}}" } else { "{\"limit\":${std.json.encode(limit)}}" }
-            jsonrpc.RpcError { code: mcpx.RESOURCE_EXHAUSTED, message: "ResourceExhausted", data: .Some(data) }
+            jsonrpc.RpcError { code: mcp.events.ERROR_RESOURCE_EXHAUSTED, message: "ResourceExhausted", data: .Some(data) }
         },
         .Unsupported { feature, value } => {
             let data = if value.is_empty() { "{\"feature\":${std.json.encode(feature)}}" } else { "{\"feature\":${std.json.encode(feature)},\"value\":${std.json.encode(value)}}" }
-            jsonrpc.RpcError { code: mcpx.UNSUPPORTED, message: "Unsupported", data: .Some(data) }
+            jsonrpc.RpcError { code: mcp.events.ERROR_UNSUPPORTED, message: "Unsupported", data: .Some(data) }
         },
         .Upstream { message, data } => jsonrpc.RpcError { code: jsonrpc.ERR_INTERNAL_ERROR, message, data: if data.is_empty() { .None } else { .Some(data) } },
         .Failed { error } => error,
@@ -314,17 +277,18 @@ priv fn mcpx.optional_u64(params: std.json.Value, key: str) -> Option<u64> fails
 }
 
 /// The event type a request names, offering `mode`: `NotFound` or `Unsupported` otherwise.
-pub fn mcpx.event_for(name: str, mode: mcpx.Delivery) -> mcpx.EventType needs { mcpx.Events } fails { mcpx.EventError } {
+pub fn mcpx.event_for(name: str, mode: mcp.events.DeliveryMode) -> mcpx.EventType needs { mcpx.Events } fails { mcpx.EventError } {
     let t = mcpx.event_type(name) ?? fail mcpx.EventError.NotFound
-    if !t.offers(mode) { fail mcpx.EventError.Unsupported { feature: "deliveryMode", value: mode.wire() } }
+    if !t.offers(mode) { fail mcpx.EventError.Unsupported { feature: "deliveryMode", value: mode.to_str() } }
     t
 }
 
 /// An event type's descriptor as `events/list` lists it, offering `modes`.
-pub fn mcpx.descriptor_json(t: mcpx.EventType, modes: Vec<mcpx.Delivery>) -> str {
+pub fn mcpx.descriptor_json(t: mcpx.EventType, modes: Vec<mcp.events.DeliveryMode>) -> str {
     let out = "{\"name\":${std.json.encode(t.name)}"
-    if !t.description.is_empty() { out.push(",\"description\":${std.json.encode(t.description)}") }
-    let wire = modes.map { m => std.json.encode(m.wire()) }
+    // Always written: SEP-3415 clients (mcp.events.decode_list) skip an event type without one.
+    out.push(",\"description\":${std.json.encode(t.description)}")
+    let wire = modes.map { m => std.json.encode(m.to_str()) }
     out.push(",\"delivery\":[${std.text.join(wire, ",")}],\"inputSchema\":${t.input_schema},\"payloadSchema\":${t.payload_schema}")
     if !t.meta.is_empty() { out.push(",\"_meta\":${t.meta}") }
     out.push("}")
@@ -332,11 +296,13 @@ pub fn mcpx.descriptor_json(t: mcpx.EventType, modes: Vec<mcpx.Delivery>) -> str
 }
 
 /// The modes `t` offers on this server: webhook only when `webhooks` is on.
-pub fn mcpx.offered_modes(t: mcpx.EventType, webhooks: bool) -> Vec<mcpx.Delivery> {
-    let out: Vec<mcpx.Delivery> = []
+pub fn mcpx.offered_modes(t: mcpx.EventType, webhooks: bool) -> Vec<mcp.events.DeliveryMode> {
+    let out: Vec<mcp.events.DeliveryMode> = []
     for m in t.delivery {
         if m is .Webhook && !webhooks { continue }
-        if !out.contains(m) { out.push(m) }
+        // A mode this server doesn't know isn't one it can serve.
+        if m is .Other { .. } { continue }
+        if !out.contains(m) { out.push(m.clone()) }
     }
     out
 }
@@ -348,7 +314,7 @@ priv fn mcpx.events_list(webhooks: bool, chatgpt: bool) -> str needs { mcpx.Even
     let listed: Vec<str> = []
     for t in mcpx.Events.list() {
         let modes = mcpx.offered_modes(t, webhooks)
-        if chatgpt { modes = if modes.contains(mcpx.Delivery.Webhook) { [mcpx.Delivery.Webhook] } else { [] } }
+        if chatgpt { modes = if modes.contains(mcp.events.DeliveryMode.Webhook) { [mcp.events.DeliveryMode.Webhook] } else { [] } }
         if modes.is_empty() { continue }
         listed.push(mcpx.descriptor_json(t, modes))
     }
@@ -394,7 +360,7 @@ pub fn mcpx.granted_heartbeat(params: std.json.Value, default_ms: u64) -> u64 {
 
 /// A notification on push stream `id` (the `events/stream` request's id, JSON text).
 pub fn mcpx.event_notification(method: str, fields: str, id: str) -> str {
-    let meta = "\"_meta\":{\"${mcpx.SUBSCRIPTION_ID_META}\":${id}}"
+    let meta = "\"_meta\":{\"${mcp.META_SUBSCRIPTION_ID}\":${id}}"
     let params = if fields.is_empty() { "{${meta}}" } else { "{${fields},${meta}}" }
     mcpx.notification(method, params)
 }
@@ -423,7 +389,7 @@ pub fn mcpx.event_error_notification(e: jsonrpc.RpcError, terminated: bool, id: 
 
 /// The `StreamEventsResult` that ends push stream `id` when the server ends it.
 pub fn mcpx.stream_events_result(id: str) -> str {
-    "{\"resultType\":\"complete\",\"_meta\":{\"${mcpx.SUBSCRIPTION_ID_META}\":${id}}}"
+    "{\"resultType\":\"complete\",\"_meta\":{\"${mcp.META_SUBSCRIPTION_ID}\":${id}}}"
 }
 
 /// A push subscription opened and its first read done: what `mcpx.push_events` follows.

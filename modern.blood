@@ -15,7 +15,7 @@ pub fn mcpx.supported_versions() -> Vec<str> {
 /// `_meta` carries the revision's keys. `header` is the `MCP-Protocol-Version` header (`""`
 /// on stdio): a version the `initialize` revisions don't know also selects this one.
 pub fn mcpx.is_modern(msg: mcpx.Incoming, header: str) -> bool {
-    if msg.method == "server/discover" || msg.method == "subscriptions/listen" { return true }
+    if msg.method == "server/discover" || msg.method == mcp.METHOD_SUBSCRIPTIONS_LISTEN { return true }
     if msg.params.get_view("_meta") is .Some(meta) {
         if meta.get_view("io.modelcontextprotocol/protocolVersion").is_some() || meta.get_view("io.modelcontextprotocol/clientCapabilities").is_some() {
             return true
@@ -55,18 +55,13 @@ pub fn mcpx.request_meta(msg: mcpx.Incoming) -> mcpx.RequestMeta fails { jsonrpc
 /// stateless request may name.
 pub fn mcpx.check_version(version: str) fails { jsonrpc.RpcError } {
     if mcp.Version.parse(version) is .Some(v) && v.era() is .Modern { return }
-    let supported = "[${std.json.encode(mcp.Version.V2026_07_28.to_str())}]"
-    fail jsonrpc.RpcError {
-        code: mcp.ERROR_UNSUPPORTED_PROTOCOL_VERSION,
-        message: "Unsupported protocol version: ${version}",
-        data: .Some("{\"supported\":${supported},\"requested\":${std.json.encode(version)}}"),
-    }
+    fail mcp.unsupported_protocol_version(version)
 }
 
 /// The HTTP status for a stateless request's error response.
 pub fn mcpx.status_for(code: i32) -> u16 {
     if code == jsonrpc.ERR_METHOD_NOT_FOUND { return 404 }
-    if code == mcpx.HEADER_MISMATCH || code == mcpx.MISSING_REQUIRED_CLIENT_CAPABILITY || code == mcp.ERROR_UNSUPPORTED_PROTOCOL_VERSION { return 400 }
+    if code == mcp.http.ERROR_HEADER_MISMATCH || code == mcp.ERROR_MISSING_CLIENT_CAPABILITY || code == mcp.ERROR_UNSUPPORTED_PROTOCOL_VERSION { return 400 }
     200
 }
 
@@ -130,18 +125,24 @@ priv fn mcpx.modern_result(server: mcpx.Server, stream: u64, msg: mcpx.Incoming,
         let caps = std.json.Value.parse(mcpx.capabilities(server)) ?? std.json.Value.Null
         if caps.get_view(needed).is_none() { fail jsonrpc.RpcError { code: jsonrpc.ERR_METHOD_NOT_FOUND, message: "Method not found: ${method} (the server has no ${needed})" } }
     }
-    let state = match msg.params.get_view("requestState") {
-        .Some(v) => {
-            let signed = v.as_str() ?? fail jsonrpc.RpcError.invalid_params("requestState must be a string")
-            mcpx.verify_state(mcpx.Sessions.state_key(), signed) ?? fail jsonrpc.RpcError.invalid_params("requestState failed its integrity check")
-        },
-        .None => "",
+    // mcp.extract_input_continuation checks inputResponses and requestState (types, sizes, keys);
+    // the integrity of requestState, which pkg/mcp leaves opaque, is checked here.
+    let continuation = if msg.params.is_object() {
+        let params = mcp.JsonObject.parse(msg.params.encode()) catch {
+            e => fail jsonrpc.RpcError.invalid_params(e.message)
+        }
+        mcp.extract_input_continuation(params) catch {
+            e => fail jsonrpc.RpcError.invalid_params(e.message)
+        }
+    } else {
+        Option<mcp.InputContinuation>.None
     }
-    let responses = match msg.params.get_view("inputResponses") {
-        .Some(v) => {
-            if !v.is_object() { fail jsonrpc.RpcError.invalid_params("inputResponses must be an object") }
-            v.encode()
-        },
+    let (signed, responses) = match continuation {
+        .Some(k) => (k.request_state, match k.input_responses { .Some(o) => o.as_str().to_owned(), .None => "" }),
+        .None => (Option<str>.None, ""),
+    }
+    let state = match signed {
+        .Some(text) => mcpx.verify_state(mcpx.Sessions.state_key(), text) ?? fail jsonrpc.RpcError.invalid_params("requestState failed its integrity check"),
         .None => "",
     }
     let principal = if stream > 0 { mcpx.Sessions.principal("", stream) } else { "" }
@@ -280,7 +281,7 @@ priv fn mcpx.runs_as_task(server: mcpx.Server, ctx: mcpx.Ctx, params: std.json.V
     let support = mcpx.task_support(name)
     if support == "forbidden" || support.is_empty() { return false }
     if !mcpx.client_has_tasks(ctx) {
-        if support == "required" { fail mcpx.tasks_required() }
+        if support == "required" { fail mcp.tasks.missing_capability_error() }
         return false
     }
     !server.deferred_task_tools.contains(name)

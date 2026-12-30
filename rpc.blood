@@ -116,7 +116,3 @@ pub fn mcpx.error_of(v: std.json.Value) -> jsonrpc.RpcError {
 /// `INVALID_PARAMS` for a name the server doesn't have: `not_found("tool greet")`.
 pub fn mcpx.not_found(what: str) -> jsonrpc.RpcError { jsonrpc.RpcError.invalid_params("unknown ${what}") }
 
-/// 2026-07-28: the HTTP headers don't match the body, or a required one is missing.
-pub const mcpx.HEADER_MISMATCH: i32 = -32020
-/// 2026-07-28: answering needs a client capability the request didn't declare.
-pub const mcpx.MISSING_REQUIRED_CLIENT_CAPABILITY: i32 = -32021

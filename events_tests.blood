@@ -20,8 +20,8 @@ priv fn now_tick() -> u64 needs { std.sys.Clock } {
 test "events: server/discover declares the extension on 2026-07-28, initialize doesn't" {
     provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
         let d = ev_result("server/discover", "")?
-        assert d.get("capabilities")?.get("extensions")?.get_view(mcpx.EVENTS_EXTENSION).is_some()
-        assert !mcpx.capabilities(mcpx.conformance.server()).contains(mcpx.EVENTS_EXTENSION)
+        assert d.get("capabilities")?.get("extensions")?.get_view(mcp.events.EXTENSION_ID).is_some()
+        assert !mcpx.capabilities(mcpx.conformance.server()).contains(mcp.events.EXTENSION_ID)
     }
 }
 
@@ -100,7 +100,7 @@ test "events: a server without event types has no events methods" {
         let r = ev_modern("events/list", "")?
         assert r.status == 404
         let d = ev_result("server/discover", "")?
-        assert !d.encode().contains(mcpx.EVENTS_EXTENSION)
+        assert !d.encode().contains(mcp.events.EXTENSION_ID)
     }
 }
 
@@ -160,7 +160,7 @@ test "events: a push stream confirms, delivers events and heartbeats, each tagge
         assert method_of(active) == "notifications/events/active"
         assert active.get("params")?.get("heartbeatMs")?.as_u64() == .Some(1_000)
         assert active.get("params")?.get("truncated")?.as_bool() == .Some(false)
-        assert active.get("params")?.get("_meta")?.get(mcpx.SUBSCRIPTION_ID_META)?.as_u64() == .Some(9)
+        assert active.get("params")?.get("_meta")?.get(mcp.META_SUBSCRIPTION_ID)?.as_u64() == .Some(9)
         let start = std.num.parse_u64(active.get("params")?.get("cursor")?.as_str() ?? "") ?? 0
         let ev = msgs[1].clone()
         assert method_of(ev) == "notifications/events/event"
@@ -168,7 +168,7 @@ test "events: a push stream confirms, delivers events and heartbeats, each tagge
         assert p.get("name")?.as_str() == .Some("clock.tick")
         assert p.get("data")?.get("tick")?.as_u64() == .Some(start + 1)
         assert p.get("cursor")?.as_str() == .Some("${start + 1}")
-        assert p.get("_meta")?.get(mcpx.SUBSCRIPTION_ID_META)?.as_u64() == .Some(9)
+        assert p.get("_meta")?.get(mcp.META_SUBSCRIPTION_ID)?.as_u64() == .Some(9)
         // Events arrive in order, each one after the last.
         let ticks: Vec<u64> = []
         for m in msgs {
@@ -187,7 +187,7 @@ test "events: a quiet push stream heartbeats with its cursor" {
         assert msgs.len() >= 2
         assert method_of(msgs[1]) == "notifications/events/heartbeat"
         assert msgs[1].get("params")?.get("cursor")?.as_str() == msgs[0].get("params")?.get("cursor")?.as_str()
-        assert msgs[1].get("params")?.get("_meta")?.get(mcpx.SUBSCRIPTION_ID_META)?.as_u64() == .Some(9)
+        assert msgs[1].get("params")?.get("_meta")?.get(mcp.META_SUBSCRIPTION_ID)?.as_u64() == .Some(9)
     }
 }
 
@@ -210,7 +210,7 @@ test "events: an upstream failure is reported and the stream goes on; revoked ac
         // The server ended it, so the final frame is the result.
         assert r[2].get("id")?.as_u64() == .Some(9)
         assert r[2].get("result")?.get("resultType")?.as_str() == .Some("complete")
-        assert r[2].get("result")?.get("_meta")?.get(mcpx.SUBSCRIPTION_ID_META)?.as_u64() == .Some(9)
+        assert r[2].get("result")?.get("_meta")?.get(mcp.META_SUBSCRIPTION_ID)?.as_u64() == .Some(9)
     }
 }
 
@@ -229,4 +229,12 @@ test "events: an invalid push subscription is answered at once, with no stream" 
         assert mismatch.status == 400
         assert mismatch.body.contains("\"code\":-32020")
     }
+}
+
+test "events: an event type without a description is still one an mcp.events client reads" {
+    let t = mcpx.EventType { name: "x.happened", input_schema: "{\"type\":\"object\"}", payload_schema: "{\"type\":\"object\"}" }
+    let list = "{\"events\":[${mcpx.descriptor_json(t, [.Poll])}]}"
+    let page = mcp.events.decode_list(mcp.JsonValue.parse(list)?)?
+    assert page.events.len() == 1
+    assert page.skipped.is_empty()
 }

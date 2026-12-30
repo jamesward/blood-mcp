@@ -7,7 +7,7 @@ namespace mcpx
 pub struct mcpx.EventDescriptor {
     pub name: str
     pub description: str = ""
-    pub delivery: Vec<mcpx.Delivery> = []
+    pub delivery: Vec<mcp.events.DeliveryMode> = []
     /// JSON text.
     pub input_schema: str = "{}"
     pub payload_schema: str = "{}"
@@ -53,29 +53,26 @@ pub struct mcpx.WebhookGrant {
 /// Whether the server offers the Events extension.
 pub fn mcpx.Client.has_events(c: mcpx.Client) -> bool {
     let caps = std.json.Value.parse(c.capabilities) ?? std.json.Value.Null
-    (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcpx.EVENTS_EXTENSION).is_some()
+    (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcp.events.EXTENSION_ID).is_some()
 }
 
 /// The server's event types (`events/list`, every page).
 pub fn mcpx.Client.list_events(mut c: mcpx.Client) -> Vec<mcpx.EventDescriptor> needs { mcpx.ClientIo } fails { mcpx.ClientError } {
     let out: Vec<mcpx.EventDescriptor> = []
     let cursor = ""
+    let pages = page_tracker()?
     loop {
         let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
         let r = c.request("events/list", params)?
         let list = r.get_view("events") ?? fail mcpx.ClientError.Protocol { detail: "events/list has no events" }
         for i in 0..list.len() {
             let e = list.at_view(i) ?? std.json.Value.Null
-            let modes: Vec<mcpx.Delivery> = []
+            let modes: Vec<mcp.events.DeliveryMode> = []
             let d = e.get_view("delivery") ?? std.json.Value.Null
             for j in 0..d.len() {
                 // A mode this client doesn't know is skipped: the extension may add more.
-                match (d.at_view(j) ?? std.json.Value.Null).as_str() ?? "" {
-                    "poll" => modes.push(mcpx.Delivery.Poll),
-                    "push" => modes.push(mcpx.Delivery.Push),
-                    "webhook" => modes.push(mcpx.Delivery.Webhook),
-                    _ => (),
-                }
+                let mode = mcp.events.DeliveryMode.parse((d.at_view(j) ?? std.json.Value.Null).as_str() ?? "")
+                if !(mode is .Other { .. }) { modes.push(mode) }
             }
             out.push(mcpx.EventDescriptor {
                 name: (e.get_view("name") ?? std.json.Value.Null).as_str() ?? "",
@@ -85,7 +82,7 @@ pub fn mcpx.Client.list_events(mut c: mcpx.Client) -> Vec<mcpx.EventDescriptor> 
                 payload_schema: (e.get_view("payloadSchema") ?? std.json.Value.Null).encode(),
             })
         }
-        cursor = (r.get_view("nextCursor") ?? std.json.Value.Null).as_str() ?? ""
+        cursor = next_cursor(mut pages, r, list.len())?
         if cursor.is_empty() { return out }
     }
 }
@@ -227,35 +224,10 @@ pub fn mcpx.new_webhook_secret() -> str needs { std.sys.Random } {
     "whsec_${std.enc.base64_str(raw.view_of(), .Standard)}"
 }
 
-/// A webhook delivery as received: its Standard Webhooks headers and its raw body.
-pub struct mcpx.WebhookDelivery {
-    /// `webhook-id`.
-    pub id: str
-    /// `webhook-timestamp`.
-    pub timestamp: str
-    /// `webhook-signature`.
-    pub signature: str
-    pub body: str
-}
-
-/// Whether a webhook delivery is genuine: one of its signatures verifies with `secret` over its
-/// id, timestamp and raw body, and the timestamp is within five minutes of `now_s` (Unix
-/// seconds).
-pub fn mcpx.verify_webhook(secret: str, delivery: mcpx.WebhookDelivery, now_s: u64) -> bool {
-    let key = (try mcpx.parse_webhook_secret(secret)).ok() ?? return false
-    let ts = std.num.parse_u64(delivery.timestamp) ?? return false
-    if ts + 300 < now_s || ts > now_s + 300 { return false }
-    let want = mcpx.webhook_signature([key], delivery.id, ts, delivery.body)
-    for sig in delivery.signature.split(" ") {
-        if std.crypto.ct_eq(std.bytes.of_str(sig).view_of(), std.bytes.of_str(want).view_of()) { return true }
-    }
-    false
-}
-
 /// How `follow_events` receives a subscription's events.
 pub struct mcpx.FollowOptions {
     /// Force a delivery mode; `None` takes push when offered, else poll.
-    pub delivery: Option<mcpx.Delivery> = .None
+    pub delivery: Option<mcp.events.DeliveryMode> = .None
     /// Where to start; `None` is now.
     pub cursor: Option<str> = .None
     /// The heartbeat interval to suggest on push.
@@ -274,15 +246,15 @@ pub fn mcpx.Client.follow_events(mut c: mcpx.Client, name: str, args: std.json.V
     let types = c.list_events()?
     let t = for d in types {
         if d.name == name { break d.clone() }
-    } else { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcpx.NOT_FOUND, message: "Unknown event type", data: .Some("{\"kind\":\"event\"}") } } }
+    } else { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcp.events.ERROR_NOT_FOUND, message: "Unknown event type", data: .Some("{\"kind\":\"event\"}") } } }
     let push = match options.delivery {
         .Some(m) => {
-            if !t.delivery.contains(m) || m is .Webhook { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcpx.UNSUPPORTED, message: "Unsupported", data: .Some("{\"feature\":\"deliveryMode\",\"value\":\"${m.wire()}\"}") } } }
+            if !t.delivery.contains(m) || m is .Webhook { fail mcpx.ClientError.Rpc { error: jsonrpc.RpcError { code: mcp.events.ERROR_UNSUPPORTED, message: "Unsupported", data: .Some("{\"feature\":\"deliveryMode\",\"value\":\"${m.to_str()}\"}") } } }
             m is .Push
         },
-        .None => t.delivery.contains(mcpx.Delivery.Push),
+        .None => t.delivery.contains(mcp.events.DeliveryMode.Push),
     }
-    if !push && !t.delivery.contains(mcpx.Delivery.Poll) { fail mcpx.ClientError.Protocol { detail: "${name} offers neither push nor poll" } }
+    if !push && !t.delivery.contains(mcp.events.DeliveryMode.Poll) { fail mcpx.ClientError.Protocol { detail: "${name} offers neither push nor poll" } }
     let cursor = options.cursor.clone()
     let seen: Vec<str> = []
     let stop = false

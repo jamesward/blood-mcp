@@ -170,6 +170,7 @@ pub fn mcpx.Client.close(c: mcpx.Client) needs { mcpx.ClientIo } {
 pub fn mcpx.Client.list_tools(mut c: mcpx.Client) -> Vec<mcpx.Tool> needs { mcpx.ClientIo } fails { mcpx.ClientError } {
     let out: Vec<mcpx.Tool> = []
     let cursor = ""
+    let pages = page_tracker()?
     loop {
         let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
         let result = c.request("tools/list", params)?
@@ -196,7 +197,7 @@ pub fn mcpx.Client.list_tools(mut c: mcpx.Client) -> Vec<mcpx.Tool> needs { mcpx
             c.header_tools.insert(name.clone(), headers)
             out.push(tool)
         }
-        cursor = (result.get_view("nextCursor") ?? std.json.Value.Null).as_str() ?? ""
+        cursor = next_cursor(mut pages, result, tools.len())?
         if cursor.is_empty() { return out }
     }
 }
@@ -271,6 +272,7 @@ pub fn mcpx.Client.ping(mut c: mcpx.Client) needs { mcpx.ClientIo } fails { mcpx
 priv fn mcpx.Client.paged(mut c: mcpx.Client, method: str, field: str) -> Vec<std.json.Value> needs { mcpx.ClientIo } fails { mcpx.ClientError } {
     let out: Vec<std.json.Value> = []
     let cursor = ""
+    let pages = page_tracker()?
     loop {
         let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
         let result = c.request(method, params)?
@@ -278,7 +280,7 @@ priv fn mcpx.Client.paged(mut c: mcpx.Client, method: str, field: str) -> Vec<st
         for i in 0..items.len() {
             if items.at_view(i) is .Some(v) { out.push(v.to_owned()) }
         }
-        cursor = (result.get_view("nextCursor") ?? std.json.Value.Null).as_str() ?? ""
+        cursor = next_cursor(mut pages, result, items.len())?
         if cursor.is_empty() { return out }
     }
 }
@@ -306,7 +308,7 @@ pub fn mcpx.Client.request_named(mut c: mcpx.Client, method: str, params: str, n
             .Ok(r) => r,
             .Err(mcpx.ClientError.Rpc { error }) => {
                 // A tool's definition may have changed: list again, and retry once.
-                if error.code == mcpx.HEADER_MISMATCH && method == "tools/call" && !retried_header {
+                if error.code == mcp.http.ERROR_HEADER_MISMATCH && method == "tools/call" && !retried_header {
                     retried_header = true
                     let _ = c.list_tools()?
                     continue(round)
@@ -330,6 +332,15 @@ pub fn mcpx.Client.request_named(mut c: mcpx.Client, method: str, params: str, n
 /// The request's params for the next MRTR round: the original params, the answers to every
 /// input request, and the server's `requestState` when it sent one.
 priv fn mcpx.retry_params(params: str, result: std.json.Value) -> str needs { mcpx.InputHandler } fails { mcpx.ClientError } {
+    // mcp.decode_input_required refuses a result that breaks SEP-2322's rules or limits (no
+    // requests and no state, an empty or oversized requestState, an unsafe URL) before any of
+    // it reaches the handler.
+    let raw = mcp.JsonObject.parse(result.encode()) catch {
+        e => fail mcpx.ClientError.Protocol { detail: "input_required result: ${e.message}" }
+    }
+    let _ = mcp.decode_input_required(raw) catch {
+        e => fail mcpx.ClientError.Protocol { detail: "input_required result: ${e.message}" }
+    }
     let answers: Vec<str> = []
     if result.get_view("inputRequests") is .Some(requests) {
         let std.json.Value.Object { keys, values } = requests else { fail mcpx.ClientError.Protocol { detail: "inputRequests is not an object" } }
@@ -666,14 +677,14 @@ priv fn mcpx.client_message(id: u64, method: str, params: str) -> str fails { mc
 /// The result in response text `text`, or its error.
 priv fn mcpx.reply_result(status: u16, text: str) -> std.json.Value fails { mcpx.ClientError } {
     if text.is_empty() { fail mcpx.ClientError.Protocol { detail: "HTTP ${status} without a response" } }
-    let v = std.json.Value.parse(text) catch {
-        std.json.Bad { .. } => fail mcpx.ClientError.Protocol { detail: "HTTP ${status}: ${text}" },
+    let response = jsonrpc.parse_response(text) catch {
+        e => fail mcpx.ClientError.Protocol { detail: "HTTP ${status}, not a JSON-RPC response (${std.text.show(e)}): ${text}" }
     }
-    if v.get_view("error") is .Some(err) {
-        fail mcpx.ClientError.Rpc { error: mcpx.error_of(err) }
-    }
-    v.get("result") catch {
-        NotFound { .. } => fail mcpx.ClientError.Protocol { detail: "HTTP ${status}: no result in ${text}" },
+    match response.outcome {
+        .Error { error } => fail mcpx.ClientError.Rpc { error },
+        .Result { raw } => std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail mcpx.ClientError.Protocol { detail: "HTTP ${status}: ${text}" },
+        },
     }
 }
 
@@ -768,4 +779,22 @@ priv fn mcpx.answer_server_request(c: mcpx.Client, data: str) needs { mcpx.Clien
             (0u16, "", "")
         },
     }
+}
+
+/// A guard for one list's pages: `mcp.client.PageCursorTracker` with its default limits.
+priv fn mcpx.page_tracker() -> mcp.client.PageCursorTracker fails { mcpx.ClientError } {
+    mcp.client.PageCursorTracker.new() catch {
+        e => fail mcpx.ClientError.Protocol { detail: e.message }
+    }
+}
+
+/// The cursor of a list's next page, or `""` after the last. `pages` refuses a repeated cursor
+/// and a list past its page, item or cursor-size limits. An empty `nextCursor` ends the list.
+priv fn mcpx.next_cursor(mut pages: mcp.client.PageCursorTracker, result: std.json.Value, items: u64) -> str fails { mcpx.ClientError } {
+    let given = (result.get_view("nextCursor") ?? std.json.Value.Null).as_str() ?? ""
+    let next = if given.is_empty() { Option<str>.None } else { Option<str>.Some(given) }
+    let cursor = pages.record(items, next) catch {
+        e => fail mcpx.ClientError.Protocol { detail: "pagination: ${e.message}" }
+    }
+    cursor ?? ""
 }
