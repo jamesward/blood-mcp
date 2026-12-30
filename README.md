@@ -8,8 +8,9 @@ and Streamable HTTP, the Tasks, Skills and MCP Apps extensions, and authorizatio
 
 > Blood is pre-alpha, and so is this library.
 
-Blood ships the core of an MCP server for one client, `pkg/mcp`. This package, `mcpx`, adds
-what that leaves out, on top of it and of `pkg/jsonrpc`:
+Blood ships the sans-I/O core of MCP, `pkg/mcp` (a server session for one client, and
+`mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.skills` and `mcp.tasks`). This package,
+`mcpx`, adds what those leave out, on top of them and of `pkg/jsonrpc`:
 
 - Streamable HTTP, sessions, and many clients at once.
 - Tools, resources and prompts as layers, and `@derive(mcpx.ToolService)`.
@@ -17,8 +18,9 @@ what that leaves out, on top of it and of `pkg/jsonrpc`:
 - Authorization, a client, and the Tasks, Skills, MCP Apps and Events extensions.
 
 A name that starts with `mcp.` or `jsonrpc.` is Blood's: `mcp.Implementation`, `mcp.Prompt`,
-`mcp.Resource.Template`, `mcp.Tool.Annotations`, `mcp.LogLevel`, `mcp.Version` and
-`jsonrpc.RpcError`. A server that only needs tools over stdio for one client can use
+`mcp.Resource.Template`, `mcp.Tool.Annotations`, `mcp.LogLevel`, `mcp.Version`,
+`mcp.SubscriptionFilter`, `mcp.events.DeliveryMode` and `jsonrpc.RpcError`; webhook receivers
+check deliveries with `mcp.events.verify_webhook`. A server that only needs tools over stdio for one client can use
 `pkg/mcp` alone. The types with a `_meta` (`mcpx.Tool`, `mcpx.Resource`, results and their
 contents) are this package's, because the extensions put their data there.
 

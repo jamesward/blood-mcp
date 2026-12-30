@@ -60,7 +60,7 @@ pub const mcpx.INPUT_REQUIRED: i32 = -32099
 ///
 /// On 2026-07-28 a request the client hasn't answered yet stops the handler (see the namespace
 /// docs). On either revision, input whose capability the client didn't declare fails
-/// `MISSING_REQUIRED_CLIENT_CAPABILITY` (`-32021`) with the capabilities in `data`.
+/// `mcp.ERROR_MISSING_CLIENT_CAPABILITY` (`-32021`) with the capabilities in `data`.
 pub fn mcpx.ask_all(ctx: mcpx.Ctx, requests: Vec<(str, mcpx.InputRequest)>, state: str) -> Map<str, std.json.Value> needs { mcpx.Sessions, std.sys.Clock } fails { jsonrpc.RpcError } {
     let answers: Map<str, std.json.Value> = Map.new()
     let caps = if ctx.modern { ctx.client_capabilities.clone() } else { mcpx.Sessions.client_capabilities(ctx.session) }
