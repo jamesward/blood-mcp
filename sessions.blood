@@ -147,9 +147,10 @@ pub struct mcpx.TaskState {
     pub poll_ms: u64 = 500
     /// When it expires, in `std.sys.Clock.now` nanoseconds.
     pub expires_ns: u64
-    /// The result (JSON text) once `completed`, the error object once `failed`.
+    /// The result (JSON text) once `completed`.
     pub result: str = ""
-    pub error: str = ""
+    /// The error once `failed`.
+    pub error: Option<jsonrpc.RpcError> = .None
     /// Outstanding input requests, by key (each JSON text).
     pub input_requests: Map<str, str> = Map.new()
     /// The client's answers so far, by key (each JSON text).
@@ -308,7 +309,7 @@ pub shareable service mcpx.Sessions {
     fn task_get(id: str) -> Option<mcpx.TaskState>;
     /// Replaces the task `id` with what `f` makes of it, unless it's already over. Answers
     /// whether it changed.
-    fn task_finish(id: str, status: str, result: str, error: str, message: str) -> bool;
+    fn task_finish(id: str, status: str, result: str, error: Option<jsonrpc.RpcError>, message: str) -> bool;
     /// Marks the task as waiting for `requests` (key to request JSON text).
     fn task_await(id: str, requests: Map<str, str>);
     /// Delivers answers to the task's outstanding requests; unknown keys are ignored. When none
@@ -828,7 +829,7 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
             .Some(t)
         }
     }
-    fn task_finish(id: str, status: str, result: str, error: str, message: str) -> bool {
+    fn task_finish(id: str, status: str, result: str, error: Option<jsonrpc.RpcError>, message: str) -> bool {
         let at = std.time.format_rfc3339(std.sys.Clock.wall())
         std.sync.Shared.with_mutex(state) { mut s =>
             let .Some(t) = s.tasks.remove(id) else { return false }

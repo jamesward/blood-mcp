@@ -187,6 +187,28 @@ test "tasks: a task-augmented call answers early, then tasks/get has its result"
     }
 }
 
+test "tasks: mcp.tasks encodes each state of a task" {
+    let base = mcpx.TaskState { id: "t1", created_at: "2026-12-30T00:00:00Z", updated_at: "2026-12-30T00:00:01Z", ttl_ms: 600000, expires_ns: 0 }
+    let working = std.json.Value.parse(mcpx.task_json(mcpx.TaskState { status_message: "half way", ..base.clone() })?)?
+    assert mcpx.json_same(working, std.json.Value.parse("{\"taskId\":\"t1\",\"status\":\"working\",\"statusMessage\":\"half way\",\"createdAt\":\"2026-12-30T00:00:00Z\",\"lastUpdatedAt\":\"2026-12-30T00:00:01Z\",\"ttlMs\":600000,\"pollIntervalMs\":500}")?)
+    let requests: Map<str, str> = Map.new()
+    requests.insert("ask", "{\"method\":\"roots/list\",\"params\":{}}")
+    let waiting = std.json.Value.parse(mcpx.task_json(mcpx.TaskState { status: "input_required", input_requests: requests, ..base.clone() })?)?
+    assert waiting.get("inputRequests")?.get("ask")?.get("method")?.as_str() == .Some("roots/list")
+    let done = std.json.Value.parse(mcpx.task_json(mcpx.TaskState { status: "completed", result: "{\"content\":[],\"resultType\":\"complete\"}", ..base.clone() })?)?
+    assert done.get("result")?.get("resultType")?.as_str() == .Some("complete")
+    let error = jsonrpc.RpcError { code: -32602, message: "bad", data: .Some("{\"k\":[1]}") }
+    let failed = std.json.Value.parse(mcpx.task_json(mcpx.TaskState { status: "failed", error: .Some(error), ..base.clone() })?)?
+    assert mcpx.json_same(failed.get("error")?, std.json.Value.parse("{\"code\":-32602,\"message\":\"bad\",\"data\":{\"k\":[1]}}")?)
+    // The extension allows only positive poll intervals: 0 is left out.
+    let cancelled = std.json.Value.parse(mcpx.task_json(mcpx.TaskState { status: "cancelled", poll_ms: 0, ..base.clone() })?)?
+    assert cancelled.get("status")?.as_str() == .Some("cancelled")
+    assert cancelled.get_view("pollIntervalMs").is_none()
+    // A result that isn't a JSON object is refused, not sent.
+    let broken = try mcpx.task_json(mcpx.TaskState { status: "completed", result: "[1]", ..base.clone() })
+    assert broken.is_err()
+}
+
 test "tasks: a tool that requires a task refuses a client without the extension" {
     provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
         let r = modern("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"failing_job\",${META}}}")?

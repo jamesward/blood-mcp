@@ -15,19 +15,44 @@ pub fn mcpx.client_has_tasks(ctx: mcpx.Ctx) -> bool {
     mcp.tasks.client_supports((try mcp.JsonObject.parse(ctx.client_capabilities)).ok())
 }
 
-/// A task's fields as JSON object members (without braces).
-pub fn mcpx.task_fields(t: mcpx.TaskState) -> str {
-    let out = "\"taskId\":${std.json.encode(t.id)},\"status\":${std.json.encode(t.status)}"
-    if !t.status_message.is_empty() { out.push(",\"statusMessage\":${std.json.encode(t.status_message)}") }
-    out.push(",\"createdAt\":${std.json.encode(t.created_at)},\"lastUpdatedAt\":${std.json.encode(t.updated_at)},\"ttlMs\":${t.ttl_ms},\"pollIntervalMs\":${t.poll_ms}")
-    if t.status == "input_required" {
-        let items: Vec<str> = []
-        t.input_requests.for_each { k, v => items.push("${std.json.encode(k)}:${v}") }
-        out.push(",\"inputRequests\":{${std.text.join(items, ",")}}")
+/// Task `t` as the Tasks extension's `DetailedTask`, which `mcp.tasks` encodes. A
+/// `pollIntervalMs` of 0 is left out (the extension allows only positive intervals).
+pub fn mcpx.detailed_task(t: mcpx.TaskState) -> mcp.tasks.DetailedTask fails { jsonrpc.RpcError } {
+    let state: mcp.tasks.Task.State = match t.status {
+        "input_required" => {
+            let items: Vec<str> = []
+            t.input_requests.for_each { k, v => items.push("${std.json.encode(k)}:${v}") }
+            .InputRequired { input_requests: mcpx.json_object("{${std.text.join(items, ",")}}", "inputRequests")? }
+        },
+        "completed" => .Completed { result: mcpx.json_object(t.result, "result")? },
+        "failed" => .Failed { error: t.error.clone() ?? jsonrpc.RpcError.internal_error("the task failed") },
+        "cancelled" => .Cancelled,
+        _ => .Working,
     }
-    if t.status == "completed" && !t.result.is_empty() { out.push(",\"result\":${t.result}") }
-    if t.status == "failed" && !t.error.is_empty() { out.push(",\"error\":${t.error}") }
-    out
+    mcp.tasks.DetailedTask {
+        task_id: t.id.clone(),
+        state,
+        status_message: if t.status_message.is_empty() { Option<str>.None } else { Option<str>.Some(t.status_message.clone()) },
+        created_at: t.created_at.clone(),
+        last_updated_at: t.updated_at.clone(),
+        ttl_ms: .Some(t.ttl_ms),
+        poll_interval_ms: if t.poll_ms == 0 { Option<u64>.None } else { Option<u64>.Some(t.poll_ms) },
+    }
+}
+
+/// Task `t` as JSON text: the object `tasks/get` answers and `notifications/tasks` carries.
+pub fn mcpx.task_json(t: mcpx.TaskState) -> str fails { jsonrpc.RpcError } {
+    let task = mcpx.detailed_task(t)?
+    let body = mcp.tasks.encode_detailed_task(task) catch {
+        mcp.tasks.Error { message, .. } => fail jsonrpc.RpcError.internal_error("task ${t.id}: ${message}")
+    }
+    "${body.as_str()}"
+}
+
+priv fn mcpx.json_object(text: str, what: str) -> mcp.JsonObject fails { jsonrpc.RpcError } {
+    mcp.JsonObject.parse(text) catch {
+        e => fail jsonrpc.RpcError.internal_error("the task's ${what} isn't a JSON object: ${e.message}")
+    }
 }
 
 /// The tool `name`'s task support: `"forbidden"`, `"optional"` or `"required"`.
@@ -61,7 +86,11 @@ pub fn mcpx.start_task(ctx: mcpx.Ctx) -> mcpx.Ctx needs { mcpx.Sessions, std.sys
     }
     mcpx.Sessions.task_put(task)
     let t = mcpx.Sessions.task_get(id) ?? fail jsonrpc.RpcError.internal_error("the task wasn't stored")
-    let created = "{\"resultType\":\"task\",${mcpx.task_fields(t)},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${ctx.server_info}}}"
+    let task = mcpx.detailed_task(t)?.to_task()
+    let (body, _) = mcp.tasks.encode_task_created(task) catch {
+        mcp.tasks.Error { message, .. } => fail jsonrpc.RpcError.internal_error("task ${id}: ${message}")
+    }
+    let created = mcpx.with_fields("${body.as_str()}", "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${ctx.server_info}}")
     mcpx.Sessions.set_stream_task(ctx.stream, id)
     let _ = mcpx.Sessions.reply(ctx.stream, mcpx.result_response(ctx.request_id, created))
     mcpx.Ctx { task_id: id, ..ctx.clone() }
@@ -71,10 +100,9 @@ pub fn mcpx.start_task(ctx: mcpx.Ctx) -> mcpx.Ctx needs { mcpx.Sessions, std.sys
 /// `isError`), or a protocol error (`failed`).
 pub fn mcpx.finish_task(id: str, outcome: Result<str, jsonrpc.RpcError>) needs { mcpx.Sessions } {
     let changed = match outcome {
-        .Ok(result) => mcpx.Sessions.task_finish(id, "completed", mcpx.with_fields(result, "\"resultType\":\"complete\""), "", ""),
+        .Ok(result) => mcpx.Sessions.task_finish(id, "completed", mcpx.with_fields(result, "\"resultType\":\"complete\""), .None, ""),
         .Err(e) => {
-            let error = mcpx.error_json(e)
-            mcpx.Sessions.task_finish(id, "failed", "", error, e.message)
+            mcpx.Sessions.task_finish(id, "failed", "", .Some(e.clone()), e.message)
         },
     }
     if changed { mcpx.notify_change(.Task(id.clone())) }
@@ -109,7 +137,7 @@ pub fn mcpx.task_method(ctx: mcpx.Ctx, method: str, params: std.json.Value) -> s
     let id = (params.get_view("taskId") ?? std.json.Value.Null).as_str() ?? fail jsonrpc.RpcError.invalid_params("taskId is required")
     let t = mcpx.Sessions.task_get(id) ?? fail jsonrpc.RpcError.invalid_params("unknown task ${id}")
     match method {
-        "tasks/get" => "{${mcpx.task_fields(t)}}",
+        "tasks/get" => mcpx.task_json(t)?,
         "tasks/update" => {
             let responses = params.get_view("inputResponses") ?? fail jsonrpc.RpcError.invalid_params("inputResponses is required")
             let std.json.Value.Object { keys, values } = responses else { fail jsonrpc.RpcError.invalid_params("inputResponses must be an object") }
