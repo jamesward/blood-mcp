@@ -117,18 +117,6 @@ priv struct StreamState {
     idle_since: Option<u64> = .None
 }
 
-/// The notification types a `subscriptions/listen` stream opted in to.
-@derive(Eq, std.Show)
-pub struct mcpx.ListenFilter {
-    pub tools: bool = false
-    pub prompts: bool = false
-    pub resources: bool = false
-    /// URIs whose `notifications/resources/updated` the stream wants.
-    pub resource_uris: Vec<str> = []
-    /// Tasks whose `notifications/tasks` the stream wants.
-    pub task_ids: Vec<str> = []
-}
-
 /// A change the server tells listening clients about.
 pub enum mcpx.Change {
     ToolsList
@@ -141,7 +129,9 @@ pub enum mcpx.Change {
 
 priv struct Listener {
     subscription_id: str
-    filter: mcpx.ListenFilter
+    filter: mcp.SubscriptionFilter
+    /// The filter's `taskIds` (`mcp.tasks.task_ids`).
+    task_ids: Vec<str>
 }
 
 /// A task of the Tasks extension (`io.modelcontextprotocol/tasks`).
@@ -305,7 +295,7 @@ pub shareable service mcpx.Sessions {
     fn state_key() -> [u8; 32];
     /// Makes `stream` a `subscriptions/listen` stream with `filter`, its notifications tagged with
     /// `subscription_id` (JSON text).
-    fn add_listener(stream: u64, subscription_id: str, filter: mcpx.ListenFilter);
+    fn add_listener(stream: u64, subscription_id: str, filter: mcp.SubscriptionFilter);
     /// The listen streams that want `change`, with their subscription ids.
     fn listeners_for(change: mcpx.Change) -> Vec<(u64, str)>;
     /// Every session's standalone stream (2025-11-25 sessions with an open `GET`).
@@ -790,8 +780,13 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
         }
     }
     fn state_key() -> [u8; 32] { key }
-    fn add_listener(stream: u64, subscription_id: str, filter: mcpx.ListenFilter) {
-        std.sync.Shared.with_mutex(state) { mut s => s.listeners.insert(stream, Listener { subscription_id: subscription_id.clone(), filter: filter.clone() }) }
+    fn add_listener(stream: u64, subscription_id: str, filter: mcp.SubscriptionFilter) {
+        // agreed_filter has checked the taskIds.
+        let task_ids = match try mcp.tasks.task_ids(filter) {
+            .Ok(ids) => ids ?? [],
+            .Err(_) => [],
+        }
+        std.sync.Shared.with_mutex(state) { mut s => s.listeners.insert(stream, Listener { subscription_id: subscription_id.clone(), filter: filter.clone(), task_ids: task_ids.clone() }) }
     }
     fn listeners_for(change: mcpx.Change) -> Vec<(u64, str)> {
         std.sync.Shared.with_mutex(state) { mut s =>
@@ -800,11 +795,11 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
                 let .Some(l) = s.listeners.get_view(id) else { continue }
                 if !s.streams.contains(id) { continue }
                 let wants = match change {
-                    .ToolsList => l.filter.tools,
-                    .PromptsList => l.filter.prompts,
-                    .ResourcesList => l.filter.resources,
-                    .Resource(uri) => l.filter.resource_uris.contains(uri),
-                    .Task(id) => l.filter.task_ids.contains(id),
+                    .ToolsList => l.filter.wants_list_changed(.Tools),
+                    .PromptsList => l.filter.wants_list_changed(.Prompts),
+                    .ResourcesList => l.filter.wants_list_changed(.Resources),
+                    .Resource(uri) => l.filter.wants_resource(uri),
+                    .Task(id) => l.task_ids.contains(id),
                 }
                 if wants { out.push((id, l.subscription_id.clone())) }
             }

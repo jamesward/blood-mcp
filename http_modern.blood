@@ -181,9 +181,16 @@ priv fn mcpx.listen(server: mcpx.Server, config: mcpx.HttpConfig, conn: u64, tab
     if !count_stream(table, conn, client, config.max_streams_per_client) { return mcpx.respond_streams_exhausted(config, msg) }
     let asked = msg.params.get_view("notifications") ?? std.json.Value.Null
     let caps = std.json.Value.parse(mcpx.capabilities(server)) ?? std.json.Value.Null
-    let filter = mcpx.agreed_filter(server, asked, caps)
+    let agreed = try {
+        let f = mcpx.agreed_filter(server, asked, caps)?
+        (f.clone(), mcpx.filter_json(f)?)
+    }
+    let (filter, notifications) = match agreed {
+        .Ok(v) => v,
+        .Err(e) => return respond_with(400, "application/json", mcpx.error_response(msg.id, e), ""),
+    }
     let stream = mcpx.Sessions.open_stream("", .Events)
-    let ack = "{\"notifications\":${mcpx.filter_json(filter)},\"_meta\":{${std.json.encode(mcp.META_SUBSCRIPTION_ID)}:${msg.id}}}"
+    let ack = "{\"notifications\":${notifications},\"_meta\":{${std.json.encode(mcp.META_SUBSCRIPTION_ID)}:${msg.id}}}"
     let _ = mcpx.Sessions.emit(stream, mcpx.notification(mcp.NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED, ack))
     mcpx.Sessions.add_listener(stream, msg.id, filter)
     mcpx.Sessions.set_ping(stream, ":\r\n\r\n", config.keep_alive_ms)
@@ -191,52 +198,46 @@ priv fn mcpx.listen(server: mcpx.Server, config: mcpx.HttpConfig, conn: u64, tab
     respond_stream(stream)
 }
 
-/// The part of the requested filter this server honors.
-pub fn mcpx.agreed_filter(server: mcpx.Server, asked: std.json.Value, caps: std.json.Value) -> mcpx.ListenFilter {
-    let uris: Vec<str> = []
-    let task_ids: Vec<str> = []
-    if server.tasks {
-        if asked.get_view("taskIds") is .Some(list) {
-            for i in 0..list.len() {
-                if list.at_view(i) is .Some(item) && item.as_str() is .Some(t) { task_ids.push(t) }
-            }
+/// The part of the requested filter (`params.notifications`, decoded by
+/// `mcp.SubscriptionFilter.decode` and `mcp.tasks.task_ids`) this server honors. A filter that
+/// doesn't decode is refused (`-32602`).
+pub fn mcpx.agreed_filter(server: mcpx.Server, asked: std.json.Value, caps: std.json.Value) -> mcp.SubscriptionFilter fails { jsonrpc.RpcError } {
+    let requested = if asked.is_null() {
+        mcp.SubscriptionFilter {}
+    } else {
+        let obj = mcp.JsonObject.parse(asked.encode()) catch {
+            e => fail jsonrpc.RpcError.invalid_params("notifications: ${e.message}")
+        }
+        mcp.SubscriptionFilter.decode(obj) catch {
+            e => fail jsonrpc.RpcError.invalid_params("notifications: ${e.message}")
         }
     }
-    if caps.get_view("resources").is_some() {
-        if asked.get_view("resourceSubscriptions") is .Some(list) {
-            for i in 0..list.len() {
-                if list.at_view(i) is .Some(item) && item.as_str() is .Some(u) { uris.push(u) }
-            }
+    let tasks: Vec<str> = if server.tasks {
+        let ids = mcp.tasks.task_ids(requested) catch {
+            e => fail jsonrpc.RpcError.invalid_params("notifications: ${e.message}")
         }
+        ids ?? []
+    } else {
+        []
     }
-    mcpx.ListenFilter {
-        tools: server.list_changed && caps.get_view("tools").is_some() && mcpx.flag(asked, "toolsListChanged"),
-        prompts: server.list_changed && caps.get_view("prompts").is_some() && mcpx.flag(asked, "promptsListChanged"),
-        resources: server.list_changed && caps.get_view("resources").is_some() && mcpx.flag(asked, "resourcesListChanged"),
-        resource_uris: uris,
-        task_ids,
+    let resources = caps.get_view("resources").is_some()
+    let agreed = mcp.SubscriptionFilter {
+        tools_list_changed: server.list_changed && caps.get_view("tools").is_some() && requested.tools_list_changed,
+        prompts_list_changed: server.list_changed && caps.get_view("prompts").is_some() && requested.prompts_list_changed,
+        resources_list_changed: server.list_changed && resources && requested.resources_list_changed,
+        resource_subscriptions: if resources { requested.resource_subscriptions.clone() } else { [] },
+    }
+    mcp.tasks.with_task_ids(agreed, tasks.view_of()) catch {
+        e => fail jsonrpc.RpcError.invalid_params("notifications: ${e.message}")
     }
 }
 
-priv fn mcpx.flag(v: std.json.Value, key: str) -> bool {
-    (v.get_view(key) ?? std.json.Value.Null).as_bool() ?? false
-}
-
-/// `filter` as a `SubscriptionFilter` object.
-pub fn mcpx.filter_json(filter: mcpx.ListenFilter) -> str {
-    let parts: Vec<str> = []
-    if filter.tools { parts.push("\"toolsListChanged\":true") }
-    if filter.prompts { parts.push("\"promptsListChanged\":true") }
-    if filter.resources { parts.push("\"resourcesListChanged\":true") }
-    if !filter.resource_uris.is_empty() {
-        let list = filter.resource_uris.map { u => std.json.encode(u) }
-        parts.push("\"resourceSubscriptions\":[${std.text.join(list, ",")}]")
+/// The `notifications` of a listen stream's acknowledgement.
+priv fn mcpx.filter_json(filter: mcp.SubscriptionFilter) -> str fails { jsonrpc.RpcError } {
+    let obj = filter.encode() catch {
+        e => fail jsonrpc.RpcError.internal_error("notifications: ${e.message}")
     }
-    if !filter.task_ids.is_empty() {
-        let list = filter.task_ids.map { u => std.json.encode(u) }
-        parts.push("\"taskIds\":[${std.text.join(list, ",")}]")
-    }
-    "{${std.text.join(parts, ",")}}"
+    obj.as_str().to_owned()
 }
 
 /// The Events methods that name an event type, and so carry `Mcp-Name`.
