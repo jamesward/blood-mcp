@@ -151,7 +151,9 @@ server.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
 
 /// What the client sees of the Python server, one line per step.
 priv fn python_session(url: str) -> Vec<str> needs { mcpx.ClientIo } fails { mcpx.ClientError } {
-    let c = mcpx.Client.connect(mcpx.ClientConfig { url: url.clone(), capabilities: "{\"elicitation\":{},\"sampling\":{}}" })?
+    // Pinned to 2025-11-25: mcp 2.x also answers 2026-07-28, where its `ctx.elicit` and
+    // `create_message` fail with "no back-channel" (they'd have to return input_required).
+    let c = mcpx.Client.connect(mcpx.ClientConfig { url: url.clone(), preferred: .V2025_11_25, capabilities: "{\"elicitation\":{},\"sampling\":{}}" })?
     defer c.close()
     let out: Vec<str> = ["version ${c.version}"]
     let names = c.list_tools()?.map { t => t.name.clone() }
