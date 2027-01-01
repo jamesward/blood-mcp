@@ -213,7 +213,12 @@ test "auth: a JWT verifier accepts the issuer's tokens for this resource and ref
         let expired = issued(ISSUER_KEY, "{\"iss\":\"https://as.example\",\"sub\":\"ada\",\"aud\":\"http://localhost/mcp\",\"scope\":\"mcp:read\",\"exp\":1000}")?
         let unscoped = issued(ISSUER_KEY, "{\"iss\":\"https://as.example\",\"sub\":\"ada\",\"aud\":\"http://localhost/mcp\",\"exp\":4000000000}")?
         let rogue = issued(ROGUE_KEY, "{\"iss\":\"https://as.example\",\"sub\":\"ada\",\"aud\":\"http://localhost/mcp\",\"scope\":\"mcp:read\",\"exp\":4000000000}")?
-        let tokens: Vec<str> = [other_aud, other_iss, expired, unscoped, rogue, "not.a.jwt"]
+        // The verifier takes any `aud` (`jose.Expect.Any`, pkg/jwt's `AudiencePolicy.Any`) and
+        // `mcpx.authorize` then requires one that names this resource: a list holding it
+        // passes, a token without `aud` doesn't.
+        let listed = issued(ISSUER_KEY, "{\"iss\":\"https://as.example\",\"sub\":\"ada\",\"aud\":[\"http://localhost/other\",\"http://localhost/mcp\"],\"scope\":\"mcp:read\",\"exp\":4000000000}")?
+        let no_aud = issued(ISSUER_KEY, "{\"iss\":\"https://as.example\",\"sub\":\"ada\",\"scope\":\"mcp:read\",\"exp\":4000000000}")?
+        let tokens: Vec<str> = [listed, other_aud, no_aud, other_iss, expired, unscoped, rogue, "not.a.jwt"]
         let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\"}}"
         let results = with_auth_server { port =>
             let init = post(port, bearer(good), INIT)
@@ -226,7 +231,7 @@ test "auth: a JWT verifier accepts the issuer's tokens for this resource and ref
         let (init_status, who, statuses) = results
         assert init_status == 200
         assert who.body.contains("\"text\":\"ada mcp:read\"")
-        assert statuses == [401, 401, 401, 403, 401, 401]
+        assert statuses == [200, 401, 401, 401, 401, 403, 401, 401]
     }
 }
 

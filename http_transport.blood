@@ -193,8 +193,8 @@ pub linear struct mcpx.Reactor {
     priv server: mcpx.Server
     priv config: mcpx.HttpConfig
     priv auth: Option<mcpx.AuthConfig>
-    /// The listener's descriptor, which the caller of `serve_http_with` owns.
-    priv listener: i32
+    /// The listener, which the caller of `serve_http_with` owns; every reactor accepts on it.
+    priv listener: view std.os.Fd
     priv jobs: std.sync.Sink<Job>
     priv table: std.sync.Shared<std.sync.Mutex<ConnTable>>
     priv shard: u64
@@ -299,8 +299,7 @@ priv fn mcpx.try_serve_listener(server: mcpx.Server, config: mcpx.HttpConfig, au
         let hooks = fork { mcpx.webhook_workers(webhook_workers) }
         // Each reactor waits on the one listener, and the kernel hands a new connection to one
         // of them.
-        let raw = listener.borrow().raw_fd()
-        let _ = std.tasks.run_workers(reactors) { shard => mcpx.run_reactor(server, config, auth, raw, jobs, table, failure, shard, reactors) }
+        let _ = std.tasks.run_workers(reactors) { shard => mcpx.run_reactor(server, config, auth, listener, jobs, table, failure, shard, reactors) }
         jobs.close()
         std.tasks.Task.join_ok(move runners)
         std.tasks.Task.join_ok(move clock)
@@ -312,7 +311,7 @@ priv fn mcpx.try_serve_listener(server: mcpx.Server, config: mcpx.HttpConfig, au
 }
 
 /// Hands reactor `shard` to the program's `mcpx.Routes`.
-priv fn mcpx.run_reactor(server: mcpx.Server, config: mcpx.HttpConfig, auth: Option<mcpx.AuthConfig>, listener: i32, jobs: std.sync.Channel<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, failure: std.sync.Shared<std.sync.Mutex<Option<mcpx.ServeError>>>, shard: u64, shards: u64) needs { mcpx.Routes } {
+priv fn mcpx.run_reactor(server: mcpx.Server, config: mcpx.HttpConfig, auth: Option<mcpx.AuthConfig>, listener: std.os.Fd, jobs: std.sync.Channel<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, failure: std.sync.Shared<std.sync.Mutex<Option<mcpx.ServeError>>>, shard: u64, shards: u64) needs { mcpx.Routes } {
     let r = mcpx.Reactor { server: server.clone(), config: config.clone(), auth: auth.clone(), listener, jobs: jobs.sink(), table: table.share(), shard, shards, failure: failure.share() }
     mcpx.Routes.serve(r)
     let mcpx.Reactor { jobs: own_jobs, table: own_table, failure: own_failure, .. } = move r
@@ -371,14 +370,12 @@ pub fn mcpx.serve_reactor_for(r: mcpx.Reactor) needs { mcpx.Features, mcpx.Serve
     scope {
         let pool_task = fork { provide { McpWorker(server, config, auth, jobs, table, shard), http.SseHub.None } { pool.run() } }
         provide { McpExchange(server, config, auth, jobs, table, shard), CancelTicker, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
-            let listener = std.os.from_raw(r.listener)
             try {
-                http.serve_exchange_on(listener, options)?
+                http.serve_exchange_on(r.listener, options)?
             } catch {
                 std.sys.IoError { kind, path } => mcpx.record_failure(failure, mcpx.ServeError.Listener(std.sys.IoError { kind, path })),
                 e => mcpx.record_failure(failure, mcpx.ServeError.Routes(e)),
             }
-            let _ = std.os.into_raw(move listener)
         }
         pool.close()
         std.tasks.Task.join_ok(move pool_task)

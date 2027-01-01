@@ -121,15 +121,6 @@ test "modern: header value encoding" {
     assert mcpx.encode_header_value(" padded ") == "=?base64?IHBhZGRlZCA=?="
 }
 
-test "modern: x-mcp-header annotations are found along properties" {
-    let schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"},\"nested\":{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"x-mcp-header\":\"Tenant\"}}}}}")?
-    let found = mcpx.header_params(schema)
-    assert found.len() == 2
-    assert found[0].0 == ["region"]
-    assert found[0].1 == "Region"
-    assert found[1].0 == ["nested", "tenant"]
-}
-
 test "modern: a listen stream is acknowledged first and gets only what it asked for" {
     provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
         let stream = mcpx.Sessions.open_stream("", .Detached)

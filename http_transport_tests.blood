@@ -221,8 +221,7 @@ priv fn leave_reset(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.send(fd, std.bytes.of_str("GET /nowhere HTTP/1.1\r\nHost: localhost\r\n\r\n${slow_post(10)}").view_of())?
-    let until = std.sys.Clock.now() + 2_000_000_000
-    while std.sys.Net.readable(fd)? == 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    let _ = std.test.wait_until(std.time.seconds(2), std.time.millis(5)) { => std.sys.Net.readable(fd)? > 0 }?
     std.sys.Clock.sleep(std.time.millis(200))
 }
 
@@ -352,22 +351,14 @@ test "http: other paths go to the program's routes, and the MCP endpoint can be 
     }
 }
 
-/// A connection to `port`, as its raw descriptor (`-1` when it can't be made).
-priv fn open_raw(port: u16) -> i32 needs { std.sys.Net } {
-    let r = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
-    match move r {
-        .Ok(fd) => std.os.into_raw(move fd),
-        .Err(_) => -1,
-    }
+/// A connection to `port`.
+priv fn open_conn(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
 }
 
-priv fn close_raw(fd: i32) needs { std.sys.Net } { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
-
-/// One request on the open keep-alive connection `raw`, read through its `Content-Length`
+/// One request on the open keep-alive connection `fd`, read through its `Content-Length`
 /// body: the status, or `0` when the connection failed or closed first.
-priv fn keep_alive_get(raw: i32, path: str) -> u16 needs { std.sys.Net, std.sys.Clock } {
-    if raw < 0 { return 0 }
-    let fd = std.os.from_raw(raw)
+priv fn keep_alive_get(fd: std.os.Fd, path: str) -> u16 needs { std.sys.Net, std.sys.Clock } {
     let done = try {
         std.sys.Net.send(fd, std.bytes.of_str("GET ${path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n").view_of())?
         let out = std.bytes.Bytes.new()
@@ -385,8 +376,12 @@ priv fn keep_alive_get(raw: i32, path: str) -> u16 needs { std.sys.Net, std.sys.
             if std.sys.Net.recv_upto(fd, mut out, 65536)? == 0 { break 0u16 }
         }
     }
-    let _ = std.os.into_raw(move fd)
     done.ok() ?? 0
+}
+
+/// Closes every connection in `conns`.
+priv fn close_all(move conns: Vec<std.os.Fd>) needs { std.sys.Net } {
+    conns.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
 }
 
 test "http: idle keep-alive connections hold no worker, stay usable, and close when idle too long" {
@@ -398,12 +393,13 @@ test "http: idle keep-alive connections hold no worker, stay usable, and close w
             let server = fork { mcpx.serve_http_with(mcpx.conformance.server(), mcpx.HttpConfig { path: "/", workers: 2, idle_ms: 1_500 }, .None, listener) }
             defer std.tasks.Task.cancel(move server)
             // Ten connections, five times the workers, each served once and left open.
-            let conns: Vec<i32> = []
+            let conns = Vec.new_linear<std.os.Fd>()
+            errdefer close_all(move conns)
             let first: Vec<u16> = []
             for _ in 0..10 {
-                let fd = open_raw(port)
+                let fd = open_conn(port)?
                 first.push(keep_alive_get(fd, "/health"))
-                conns.push(fd)
+                conns.push_linear(move fd)
             }
             // A new connection is served at once, and so is each idle one again.
             let started = std.sys.Clock.now()
@@ -415,7 +411,7 @@ test "http: idle keep-alive connections hold no worker, stay usable, and close w
             std.sys.Clock.sleep(std.time.millis(2_500))
             let expired: Vec<u16> = []
             for fd in conns { expired.push(keep_alive_get(fd, "/health")) }
-            for fd in conns { close_raw(fd) }
+            close_all(move conns)
             (first, (fresh.status, fresh_ms), reused, expired)
         }
         assert first.len() == 10
@@ -435,19 +431,21 @@ test "http: past max_connections a new connection waits for one to close" {
         let (held, waited, after) = scope {
             let server = fork { mcpx.serve_http_with(mcpx.conformance.server(), mcpx.HttpConfig { path: "/", workers: 2, max_connections: 2 }, .None, listener) }
             defer std.tasks.Task.cancel(move server)
-            let a = open_raw(port)
-            let b = open_raw(port)
+            let a = open_conn(port)?
+            errdefer std.sys.Net.close_quiet(move a)
+            let b = open_conn(port)?
+            errdefer std.sys.Net.close_quiet(move b)
             let held = (keep_alive_get(a, "/health"), keep_alive_get(b, "/health"))
             // A third connection is accepted by the kernel, not served while two are open.
-            let c = open_raw(port)
+            let c = open_conn(port)?
             let started = std.sys.Clock.now()
             let waiter = fork { keep_alive_get(c, "/health") }
             std.sys.Clock.sleep(std.time.millis(800))
-            close_raw(a)
+            std.sys.Net.close_quiet(move a)
             let third = std.tasks.Task.join_ok(move waiter)
             let waited_ms = (std.sys.Clock.now() - started) / 1_000_000
-            close_raw(b)
-            close_raw(c)
+            std.sys.Net.close_quiet(move b)
+            std.sys.Net.close_quiet(move c)
             (held, waited_ms >= 700, third)
         }
         assert held == (200u16, 200u16)
@@ -466,23 +464,21 @@ test "http: more than 64 workers all run: 90 open streams leave a request a work
             defer std.tasks.Task.cancel(move server)
             let session = session_of(post(port, ACCEPT_BOTH, INIT))
             // Ninety standalone streams, each holding a worker while it's open.
-            let streams: Vec<i32> = []
+            let streams = Vec.new_linear<std.os.Fd>()
+            errdefer close_all(move streams)
             let opened: u64 = 0
             for _ in 0..90 {
-                let fd = open_raw(port)
-                if fd < 0 { continue }
-                let f = std.os.from_raw(fd)
+                let f = open_conn(port)?
                 let sent = try std.sys.Net.send(f, std.bytes.of_str("GET /mcp HTTP/1.1\r\nHost: localhost:${port}\r\nAccept: text/event-stream\r\nMcp-Session-Id: ${session}\r\n\r\n").view_of())
                 let head = std.bytes.Bytes.new()
                 let got = try std.sys.Net.recv_upto(f, mut head, 4096)
-                let _ = std.os.into_raw(move f)
                 if sent.is_ok() && got.is_ok() && std.text.from_utf8_lossy(head.view_of()).starts_with("HTTP/1.1 200") { opened += 1 }
-                streams.push(fd)
+                streams.push_linear(move f)
             }
             let started = std.sys.Clock.now()
             let ping = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${session}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
             let ms = (std.sys.Clock.now() - started) / 1_000_000
-            for fd in streams { close_raw(fd) }
+            close_all(move streams)
             (opened, ping.status, ms)
         }
         assert opened == 90
@@ -578,10 +574,14 @@ test "http: try_serve_http_with says that routes conflict" {
 
 test "http: try_serve_http_with says that the listener failed" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None, mcpx.TokenVerifier.None, mcpx.Routes.None } {
-        // Closed already.
-        let closed = std.os.from_raw(-1)
-        let ended = try mcpx.try_serve_http_with(mcpx.conformance.server(), mcpx.HttpConfig {}, .None, closed)
-        let _ = std.os.into_raw(move closed)
+        // A descriptor that isn't an open host socket.
+        let made = std.os.Fd.virtual(0)
+        let bad = match move made {
+            .Some(fd) => move fd,
+            .None => return assert false,
+        }
+        let ended = try mcpx.try_serve_http_with(mcpx.conformance.server(), mcpx.HttpConfig {}, .None, bad)
+        std.sys.Net.close_quiet(move bad)
         assert ended is .Err(.Listener(_))
     }
 }

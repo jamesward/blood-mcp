@@ -825,7 +825,9 @@ such as `tls.Unaudited`, provided once at `main`).
   `x-mcp-header` annotations are invalid, is left out with a warning on standard error.
 - **Calls:** `call_tool`, `read_resource`, `get_prompt`, `complete`, `ping`, and `request` for
   any other method. On 2026-07-28 the client sends `Mcp-Method`, `Mcp-Name` and the
-  `Mcp-Param-*` headers a tool's annotations ask for.
+  `Mcp-Param-*` headers a tool's annotations ask for (`mcp.client.extract_mcp_headers`:
+  integers are sent in canonical form, and a call whose annotated argument doesn't have its
+  declared type fails with `ClientError.Protocol` before it's sent).
 - **Input:** `mcpx.InputHandler.answer(method, params)` answers elicitation, sampling and roots
   requests. Declare `elicitation`, `sampling` and `roots` in `ClientConfig.capabilities` only
   when the handler answers them. On 2026-07-28 the client answers each `InputRequiredResult`

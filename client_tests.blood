@@ -197,3 +197,46 @@ test "client: a skill entry that breaks the rules is refused" {
         assert (try mcpx.skill_entry_of(std.json.Value.parse(bad)?)).is_err()
     }
 }
+
+/// A tool whose `x-mcp-header` annotations sit on nested properties, and one whose nested
+/// annotation is on a `number`, which makes it invalid.
+const NESTED_HEADERS_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"scope\":{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"x-mcp-header\":\"Tenant\"},\"limit\":{\"type\":\"integer\",\"x-mcp-header\":\"Limit\"}}}}}"
+const NESTED_NUMBER_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"scope\":{\"type\":\"object\",\"properties\":{\"score\":{\"type\":\"number\",\"x-mcp-header\":\"Score\"}}}}}"
+
+priv layer NestedHeaderTools: mcpx.Tools {
+    fn list() -> Vec<mcpx.Tool> {
+        [mcpx.Tool { name: "scoped", input_schema: NESTED_HEADERS_SCHEMA }, mcpx.Tool { name: "scored", input_schema: NESTED_NUMBER_SCHEMA }]
+    }
+    fn call(_ctx: mcpx.Ctx, name: str, args: std.json.Value) -> mcpx.CallToolResult fails { mcpx.ToolError, jsonrpc.RpcError } {
+        mcpx.CallToolResult.text("${name} ${args.encode()}")
+    }
+}
+
+priv fn nested_session(port: u16) -> (Vec<str>, str, bool) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
+    let c = mcpx.Client.connect(mcpx.ClientConfig { url: "http://127.0.0.1:${port}/mcp", preferred: .V2026_07_28 })?
+    defer c.close()
+    let names = c.list_tools()?.map { t => t.name.clone() }
+    // The server refuses a call whose nested `Mcp-Param-*` headers are missing or differ.
+    let text = mcpx.content_text(c.call_tool("scoped", std.json.Value.parse("{\"scope\":{\"tenant\":\"acme\",\"limit\":1e1}}") ?? std.json.Value.Null)?)
+    // An argument that doesn't fit its annotation's type is refused before it's sent.
+    let refused = (try c.call_tool("scoped", std.json.Value.parse("{\"scope\":{\"tenant\":7}}") ?? std.json.Value.Null)) is .Err(mcpx.ClientError.Protocol { .. })
+    (names, text, refused)
+}
+
+test "client: nested x-mcp-header annotations become Mcp-Param headers the server checks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, NestedHeaderTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
+        let listener = mcpx.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let r = scope {
+            let server = fork { mcpx.serve_http(mcpx.Server { info: mcp.Implementation { name: "nested", version: "1" } }, mcpx.HttpConfig { workers: 4 }, listener) }
+            let r = provide { mcpx.InputHandler.None, http.TlsNone, http.DnsLookup } { try nested_session(port) }
+            std.tasks.Task.cancel(move server)
+            r
+        }
+        let .Ok((names, text, refused)) = r else { return assert false }
+        assert names == ["scoped"]
+        assert text == "scoped {\"scope\":{\"tenant\":\"acme\",\"limit\":1e1}}"
+        assert refused
+    }
+}

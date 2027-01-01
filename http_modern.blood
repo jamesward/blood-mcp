@@ -120,27 +120,6 @@ pub fn mcpx.encode_header_value(text: str) -> str {
     "=?base64?${std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)}?="
 }
 
-/// The `x-mcp-header` annotations of a tool's input schema: each property path and its header
-/// name. Only chains of `properties` count.
-pub fn mcpx.header_params(schema: std.json.Value) -> Vec<(Vec<str>, str)> {
-    let out: Vec<(Vec<str>, str)> = []
-    mcpx.collect_header_params(schema, [], mut out, 0)
-    out
-}
-
-priv fn mcpx.collect_header_params(schema: std.json.Value, path: Vec<str>, mut out: Vec<(Vec<str>, str)>, depth: u64) {
-    if depth > 16 { return }
-    let .Some(props) = schema.get_view("properties") else { return }
-    let std.json.Value.Object { keys, values } = props else { return }
-    for i in 0..keys.len() {
-        let p = path.clone()
-        p.push(keys.get(i).clone())
-        let prop = values.get(i)
-        if (prop.get_view("x-mcp-header") ?? std.json.Value.Null).as_str() is .Some(h) { out.push((p.clone(), h)) }
-        mcpx.collect_header_params(prop, p, mut out, depth + 1)
-    }
-}
-
 /// The value at `path` in `args`, or `Null`.
 priv fn mcpx.value_at(args: std.json.Value, path: Vec<str>) -> std.json.Value {
     let cur = args.clone()
@@ -155,9 +134,12 @@ priv fn mcpx.check_param_headers(req: HttpRequest, tool: str, args: std.json.Val
     let schema_text = for t in mcpx.Tools.list() {
         if t.name == tool { break t.input_schema.clone() }
     } else { return }
-    let schema = std.json.Value.parse(schema_text) ?? return
-    for (path, name) in mcpx.header_params(schema) {
-        let v = mcpx.value_at(args, path)
+    // A tool whose annotations are invalid is one clients leave out, so it has no headers to check.
+    let object = mcp.JsonObject.parse(schema_text) catch { mcp.Error { .. } => return }
+    let params = mcp.client.validate_mcp_headers(object) catch { mcp.client.Error { .. } => return }
+    for p in params {
+        let name = p.token
+        let v = mcpx.value_at(args, p.path)
         if v.is_null() { continue }
         let header = "mcp-param-${name.lower()}"
         let raw = header_of(req, header) ?? fail mcpx.mismatch("the Mcp-Param-${name} header is required: its argument is in the body")
