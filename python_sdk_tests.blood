@@ -2,26 +2,26 @@
 /// host network. Passes without running when no Docker daemon answers.
 namespace mcpx.conformance
 
-const PYTHON_MCP_VERSION: str = "1.30.0"
+const PYTHON_MCP_VERSION: str = "2.4.1"
 
 priv fn python_image() -> str { "blood-mcp-python-sdk:${PYTHON_MCP_VERSION}" }
 
 const PYTHON_CLIENT: str = """
 import asyncio, sys
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 async def main(url):
-    async with streamablehttp_client(url) as (read, write, _):
+    async with streamable_http_client(url) as (read, write):
         async with ClientSession(read, write) as s:
             init = await s.initialize()
-            print("server", init.serverInfo.name)
+            print("server", init.server_info.name)
             tools = await s.list_tools()
             print("tools", len(tools.tools))
             r = await s.call_tool("test_simple_text", {})
             print("text", r.content[0].text)
             e = await s.call_tool("test_error_handling", {})
-            print("error", e.isError)
+            print("error", e.is_error)
             p = await s.get_prompt("test_prompt_with_arguments", {"arg1": "a", "arg2": "b"})
             print("prompt", p.messages[0].content.text)
             res = await s.read_resource("test://static-text")
@@ -66,19 +66,19 @@ test "interop: the Python SDK client lists, calls, reads and gets prompts" {
 const PYTHON_DERIVED_CLIENT: str = """
 import asyncio, json, sys
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 async def main(url):
-    async with streamablehttp_client(url) as (read, write, _):
+    async with streamable_http_client(url) as (read, write):
         async with ClientSession(read, write) as s:
             await s.initialize()
             tools = {t.name: t for t in (await s.list_tools()).tools}
-            print("forecast output schema", tools["forecast"].outputSchema is not None)
+            print("forecast output schema", tools["forecast"].output_schema is not None)
             # The SDK checks structuredContent against the output schema.
             r = await s.call_tool("forecast", {"city": "Oslo", "days": 2})
-            print("structured", json.dumps(r.structuredContent, sort_keys=True))
+            print("structured", json.dumps(r.structured_content, sort_keys=True))
             r = await s.call_tool("forecast", {"city": "Atlantis", "days": 1})
-            print("error", r.isError, r.content[0].text)
+            print("error", r.is_error, r.content[0].text)
             r = await s.call_tool("sum", {"values": [1, 2, 3]})
             print("sum", r.content[0].text)
 
@@ -113,10 +113,10 @@ test "interop: the Python SDK client validates a derived tool's structured outpu
 const PYTHON_SERVER: str = """
 import sys
 from pydantic import BaseModel
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.mcpserver import MCPServer, Context
 from mcp.types import SamplingMessage, TextContent
 
-server = FastMCP("python-sdk-server", host="127.0.0.1", port=int(sys.argv[1]))
+server = MCPServer("python-sdk-server")
 
 class Name(BaseModel):
     name: str
@@ -146,12 +146,14 @@ def greeting() -> str:
 def welcome(name: str) -> str:
     return f"Welcome, {name}"
 
-server.run(transport="streamable-http")
+server.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
 """
 
 /// What the client sees of the Python server, one line per step.
 priv fn python_session(url: str) -> Vec<str> needs { mcpx.ClientIo } fails { mcpx.ClientError } {
-    let c = mcpx.Client.connect(mcpx.ClientConfig { url: url.clone(), capabilities: "{\"elicitation\":{},\"sampling\":{}}" })?
+    // Pinned to 2025-11-25: mcp 2.x also answers 2026-07-28, where its `ctx.elicit` and
+    // `create_message` fail with "no back-channel" (they'd have to return input_required).
+    let c = mcpx.Client.connect(mcpx.ClientConfig { url: url.clone(), preferred: .V2025_11_25, capabilities: "{\"elicitation\":{},\"sampling\":{}}" })?
     defer c.close()
     let out: Vec<str> = ["version ${c.version}"]
     let names = c.list_tools()?.map { t => t.name.clone() }

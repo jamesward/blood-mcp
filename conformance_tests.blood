@@ -7,7 +7,7 @@ namespace mcpx.conformance
 /// The kit release that grades the 2025-11-25 revision.
 const KIT_VERSION: str = "0.1.16"
 /// The kit release that grades the 2026-07-28 revision (`--requirements 2026-07-28`).
-const MODERN_KIT_VERSION: str = "0.2.0-alpha.12"
+const MODERN_KIT_VERSION: str = "0.2.0"
 
 pub fn mcpx.conformance.kit_image(version: str) -> str { "blood-mcp-conformance:${version}" }
 
