@@ -2,7 +2,7 @@
 /// host network. Passes without running when no Docker daemon answers.
 namespace mcpx.conformance
 
-const PYTHON_MCP_VERSION: str = "1.30.0"
+const PYTHON_MCP_VERSION: str = "2.4.1"
 
 priv fn python_image() -> str { "blood-mcp-python-sdk:${PYTHON_MCP_VERSION}" }
 
