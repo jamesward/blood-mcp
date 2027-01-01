@@ -505,9 +505,15 @@ priv fn mcpx.random_token(bytes: u64) -> str needs { std.sys.Random } {
     std.enc.base64_str(raw.view_of(), .UrlNoPad)
 }
 
-priv fn mcpx.pre_verified(config: mcpx.WebhookConfig, url: str) -> bool {
+/// Whether `url` starts with one of `config.pre_verified`, at a URL boundary.
+pub fn mcpx.pre_verified(config: mcpx.WebhookConfig, url: str) -> bool {
     for p in config.pre_verified {
-        if url.starts_with(p) { return true }
+        // The prefix must end at a URL boundary, so `https://hooks.example.com` doesn't match
+        // `https://hooks.example.com.attacker.net/`.
+        if !url.starts_with(p) { continue }
+        if p.ends_with("/") || url.len() == p.len() { return true }
+        let next = url[p.len()..p.len() + 1]
+        if next == "/" || next == "?" || next == "#" { return true }
     }
     false
 }

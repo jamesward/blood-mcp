@@ -673,7 +673,10 @@ priv fn mcpx.quality(fields: Vec<str>) -> u64 {
         let v = f[2..f.len()].trim()
         if v == "1" || v.starts_with("1.") { return 1000 }
         if !v.starts_with("0") { return 0 }
-        let digits = if v.len() > 2 { v[2..std.num.min(v.len(), 5)].clone() } else { "" }
+        // Cut only at character boundaries: a multibyte character in the value is malformed.
+        let end = std.num.min(v.len(), 5)
+        if v.len() > 2 && !(v.is_char_boundary(2) && v.is_char_boundary(end)) { return 0 }
+        let digits = if v.len() > 2 { v[2..end].clone() } else { "" }
         let n = (try std.num.parse_u64(digits)).ok() ?? 0
         return match digits.len() {
             1 => n * 100,

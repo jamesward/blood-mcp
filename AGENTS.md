@@ -77,3 +77,16 @@ TESTCONTAINERS_REQUIRED=1 MCP_CONFORMANCE_CLIENT=/tmp/mcp-conformance-client blo
 ## Maintenance routine
 
 `.factory/MAINTENANCE.md`, run by a scheduled routine.
+
+## Hostile input
+
+Reviewed adversarially in 2027-01 (`adversarial_tests.blood` holds the regressions). What the next change must keep:
+
+- Never slice a `str` at a fixed byte offset taken from a peer's text (`Authorization`, `Accept`, URLs): check `is_char_boundary` first. A split character is a hard `utf8_boundary` trap that takes down a worker or the reactor.
+- `WebhookConfig.pre_verified` entries match at a URL boundary (`/`, `?`, `#` or the end), never as a bare string prefix.
+- A skill file URI from a server has no `.` or `..` segment (also a trailing one) and no backslash.
+- Webhook callbacks never follow redirects, and pkg/http's address filter (private, loopback, link-local, metadata) stays on; `allow_private` and `allow_http` default to false.
+- Secrets and MACs compare with `std.crypto.ct_eq`; a webhook secret is never logged.
+- Tasks that expire without being polled are swept when a new task is stored.
+
+Still open (areas only; the details are in a private issue): the client's OAuth discovery trusts the server's choice of authorization server and token endpoint; the client can hang on a server that trickles a stream; `requestState` signing binds no principal, method or expiry; the tasks store has no count cap; the webhook workers and several bookkeeping maps are shared or unbounded; the HTTP server has no per-client cap without a principal, buffers POST bodies before the auth check, and keeps its job queue unbounded. Each needs a design decision, so none is fixed here.

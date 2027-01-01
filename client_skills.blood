@@ -186,7 +186,7 @@ pub fn mcpx.skill_entry_of(v: std.json.Value) -> mcpx.SkillEntry fails { mcpx.Sk
         let r = resources.at_view(i) ?? continue
         let file = (r.get_view("uri") ?? std.json.Value.Null).as_str() ?? fail mcpx.SkillEntryError { detail: "${uri}: a file has no uri" }
         if file != uri && !file.starts_with("${root}/") { fail mcpx.SkillEntryError { detail: "${uri}: ${file} is outside the skill" } }
-        if file.contains("/../") || file.contains("/./") { fail mcpx.SkillEntryError { detail: "${uri}: ${file} has a . or .. segment" } }
+        if file.contains("/../") || file.contains("/./") || file.ends_with("/..") || file.ends_with("/.") || file.contains("\\") { fail mcpx.SkillEntryError { detail: "${uri}: ${file} has a . or .. segment" } }
         if !seen.insert(file.clone()) { fail mcpx.SkillEntryError { detail: "${uri}: ${file} is listed twice" } }
         let digest = (r.get_view("digest") ?? std.json.Value.Null).as_str() ?? ""
         if !mcp.skills.is_valid_digest(digest) { fail mcpx.SkillEntryError { detail: "${uri}: ${file} has no valid sha256 digest" } }

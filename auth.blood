@@ -126,7 +126,7 @@ priv fn mcpx.canonical_resource(s: str) -> str {
 pub fn mcpx.authorize(auth: mcpx.AuthConfig, header: str) -> mcpx.Principal needs { mcpx.TokenVerifier } fails { mcpx.AuthError } {
     let value = header.trim()
     if value.is_empty() { fail mcpx.AuthError.Missing }
-    if value.len() <= 7 || value[0..7].lower() != "bearer " { fail mcpx.AuthError.Invalid { detail: "the Authorization header must use the Bearer scheme" } }
+    if value.len() <= 7 || !value.is_char_boundary(7) || value[0..7].lower() != "bearer " { fail mcpx.AuthError.Invalid { detail: "the Authorization header must use the Bearer scheme" } }
     let token = value[7..value.len()].trim()
     if token.is_empty() { fail mcpx.AuthError.Invalid { detail: "the bearer token is empty" } }
     let p = mcpx.TokenVerifier.verify(token)?

@@ -816,7 +816,16 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
         }
     }
     fn task_put(task: mcpx.TaskState) {
-        std.sync.Shared.with_mutex(state) { mut s => s.tasks.insert(task.id.clone(), task.clone()) }
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            // Expired tasks nobody polls would otherwise stay for the life of the process.
+            let dead: Vec<str> = []
+            for id in s.tasks.keys_view() {
+                if s.tasks.get_view(id) is .Some(t) && t.ttl_ms > 0 && now > t.expires_ns { dead.push(id.clone()) }
+            }
+            for id in dead { let _ = s.tasks.remove(id) }
+            s.tasks.insert(task.id.clone(), task.clone())
+        }
     }
     fn task_get(id: str) -> Option<mcpx.TaskState> {
         let now = std.sys.Clock.now()
