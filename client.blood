@@ -72,8 +72,9 @@ pub struct mcpx.Client {
     pub capabilities: str
     pub instructions: str
     priv next_id: u64
-    /// `x-mcp-header` annotations by tool, learned from `list_tools`.
-    priv header_tools: Map<str, Vec<(Vec<str>, str)>>
+    /// The input schemas of the tools with `x-mcp-header` annotations, learned from
+    /// `list_tools`.
+    priv header_tools: Map<str, mcp.JsonObject>
     /// The authorization state: tokens and what discovery found.
     pub oauth: mcpx.OAuthSession = mcpx.OAuthSession {}
 }
@@ -183,9 +184,21 @@ pub fn mcpx.Client.list_tools(mut c: mcpx.Client) -> Vec<mcpx.Tool> needs { mcpx
                 mcpx.warn("leaving out tool ${name}: its inputSchema is not a JSON Schema object")
                 continue
             }
-            let headers = mcpx.header_params(schema.to_owned())
-            if mcpx.invalid_headers(schema.to_owned(), headers) is .Some(why) {
-                mcpx.warn("leaving out tool ${name}: ${why}")
+            let object = mcp.JsonObject.from_value(schema.to_owned()) catch {
+                _ => {
+                    mcpx.warn("leaving out tool ${name}: its inputSchema is not a JSON Schema object")
+                    continue
+                },
+            }
+            let annotated = mcp.client.validate_mcp_headers(object) catch {
+                e => {
+                    mcpx.warn("leaving out tool ${name}: ${e.message}")
+                    continue
+                },
+            }
+            // An annotation anywhere but along `properties` invalidates the tool.
+            if mcpx.stray_header(schema, false, 0) {
+                mcpx.warn("leaving out tool ${name}: an x-mcp-header is outside a chain of properties")
                 continue
             }
             let tool = std.json.decode<mcpx.Tool>(t.encode()) catch {
@@ -194,7 +207,7 @@ pub fn mcpx.Client.list_tools(mut c: mcpx.Client) -> Vec<mcpx.Tool> needs { mcpx
                     continue
                 },
             }
-            c.header_tools.insert(name.clone(), headers)
+            if !annotated.is_empty() { c.header_tools.insert(name.clone(), object) } else { let _ = c.header_tools.remove(name) }
             out.push(tool)
         }
         cursor = next_cursor(mut pages, result, tools.len())?
@@ -512,17 +525,14 @@ priv fn mcpx.post_request(c: mcpx.Client, body: str, method: str, name: str, arg
     if c.is_modern() {
         extra.push(("Mcp-Method", method.clone()))
         if !name.is_empty() { extra.push(("Mcp-Name", mcpx.encode_header_value(name))) }
-        if method == "tools/call" {
-            for (path, header) in c.header_tools.get_cloned(name) ?? [] {
-                let v = mcpx.value_at_path(args, path)
-                let text = match v {
-                    std.json.Value.Str { value } => value.clone(),
-                    std.json.Value.Bool { value } => if value { "true" } else { "false" },
-                    std.json.Value.Number { value } => value.text.clone(),
-                    _ => continue,
-                }
-                extra.push(("Mcp-Param-${header}", mcpx.encode_header_value(text)))
+        if method == "tools/call" && args.is_object() && c.header_tools.get_view(name) is .Some(schema) {
+            let arguments = mcp.JsonObject.from_value(args) catch {
+                _ => fail mcpx.ClientError.Protocol { detail: "the arguments of tool ${name} are not a JSON object" },
             }
+            let pairs = mcp.client.extract_mcp_headers(schema, arguments) catch {
+                e => fail mcpx.ClientError.Protocol { detail: "the arguments of tool ${name} don't fit its x-mcp-header annotations: ${e.message}" },
+            }
+            for pair in pairs { extra.push(pair.clone()) }
         }
     }
     for (n, v) in extra {
@@ -531,45 +541,6 @@ priv fn mcpx.post_request(c: mcpx.Client, body: str, method: str, name: str, arg
         }
     }
     req
-}
-
-priv fn mcpx.value_at_path(args: std.json.Value, path: Vec<str>) -> std.json.Value {
-    let cur = args.clone()
-    for k in path {
-        cur = cur.get(k) ?? return std.json.Value.Null
-    }
-    cur
-}
-
-/// Why a tool's `x-mcp-header` annotations are invalid, or `None`.
-pub fn mcpx.invalid_headers(schema: std.json.Value, found: Vec<(Vec<str>, str)>) -> Option<str> {
-    let seen: Vec<str> = []
-    for (path, name) in found {
-        if name.is_empty() { return .Some("an x-mcp-header is empty") }
-        for i in 0..name.len() {
-            if !http.is_tchar(name.byte(i)) { return .Some("x-mcp-header '${name}' is not an HTTP token") }
-        }
-        let lower = name.lower()
-        if seen.contains(lower) { return .Some("x-mcp-header '${name}' is not unique") }
-        seen.push(lower)
-        let prop = mcpx.schema_at(schema, path)
-        let kind = (prop.get_view("type") ?? std.json.Value.Null).as_str() ?? ""
-        if !(kind == "string" || kind == "integer" || kind == "boolean") {
-            return .Some("x-mcp-header '${name}' is on a parameter that isn't a string, integer or boolean")
-        }
-    }
-    // An annotation anywhere but along `properties` invalidates the tool.
-    if mcpx.stray_header(schema, false, 0) { return .Some("an x-mcp-header is outside a chain of properties") }
-    .None
-}
-
-priv fn mcpx.schema_at(schema: std.json.Value, path: Vec<str>) -> std.json.Value {
-    let cur = schema.clone()
-    for k in path {
-        let props = cur.get("properties") ?? return std.json.Value.Null
-        cur = props.get(k) ?? return std.json.Value.Null
-    }
-    cur
 }
 
 /// Whether `v` holds an `x-mcp-header` somewhere other than a property reached through

@@ -139,10 +139,7 @@ test "a client's response reaches the waiting request" {
         let got = scope {
             let asker = fork { mcpx.sample_text(mcpx.Ctx { session: "s", stream }, "hi", 10) ?? "failed" }
             // The client sees the request on the stream, then answers it.
-            loop {
-                if mcpx.Sessions.backlog(stream, 0).events.len() > 0 { break }
-                std.sys.Clock.sleep(std.time.millis(2))
-            }
+            let _ = std.test.wait_until(std.time.seconds(10), std.time.millis(2)) { => mcpx.Sessions.backlog(stream, 0).events.len() > 0 }
             let request = mcpx.Sessions.backlog(stream, 0).events[0].1
             let id = (try std.json.Value.parse(request)).ok() ?? std.json.Value.Null
             let reply = "{\"jsonrpc\":\"2.0\",\"id\":${(id.get_view("id") ?? std.json.Value.Null).encode()},\"result\":{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"hello\"},\"model\":\"m\"}}"

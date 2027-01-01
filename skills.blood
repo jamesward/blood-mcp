@@ -173,7 +173,7 @@ pub fn mcpx.skill_frontmatter(text: str) -> str fails { mcpx.SkillError } {
     if !closed { fail mcpx.SkillError { message: "its frontmatter has no closing ---" } }
     let yaml_text = std.text.join(body, "\n")
     if yaml_text.len() > 65_536 { fail mcpx.SkillError { message: "its frontmatter is longer than 64 KiB" } }
-    let doc = yaml.parse(yaml_text) catch {
+    let doc = yaml.Doc.parse(yaml_text) catch {
         e => fail mcpx.SkillError { message: "its frontmatter is not valid YAML: ${std.text.show(e)}" },
     }
     let root = doc.root_id() ?? fail mcpx.SkillError { message: "its frontmatter is empty" }

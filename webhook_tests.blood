@@ -231,14 +231,8 @@ test "webhooks: what events/subscribe refuses before contacting anyone" {
 
 /// Waits up to `wait_ms` for every webhook subscription to record a delivery.
 priv fn delivered_within(wait_ms: u64) needs { mcpx.Webhooks, std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
-    loop {
-        let pending = false
-        for h in mcpx.Webhooks.list() {
-            if h.last_delivery_at.is_empty() { pending = true }
-        }
-        if !pending || std.sys.Clock.now() > deadline { return }
-        std.sys.Clock.sleep(std.time.millis(2))
+    let _ = std.test.wait_until(std.time.millis(wait_ms.to_i64()), std.time.millis(2)) { =>
+        mcpx.Webhooks.list().filter { h => h.last_delivery_at.is_empty() }.is_empty()
     }
 }
 

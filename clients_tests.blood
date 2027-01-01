@@ -95,13 +95,15 @@ test "clients: a handler sees its server's endpoint" {
 }
 
 /// Opens an `events/stream` on `port` from `ip` (none when `""`) and reads until it's confirmed,
-/// or until the server answered and closed. Answers the connection (`-1` when it failed) and
+/// or until the server answered and closed. Answers the connection (none when it failed) and
 /// what arrived.
-priv fn open_who_stream(port: u16, ip: str) -> (i32, str) needs { std.sys.Net } {
+priv fn open_who_stream(port: u16, ip: str) -> (Option<std.os.Fd>, str) needs { std.sys.Net } {
     let headers = if ip.is_empty() { "" } else { "X-Forwarded-For: ${ip}\r\n" }
-    let raw = open_raw(port)
-    if raw < 0 { return (raw, "") }
-    let fd = std.os.from_raw(raw)
+    let opened = try open_conn(port)
+    let fd = match move opened {
+        .Ok(fd) => move fd,
+        .Err(_) => return (.None, ""),
+    }
     let got = try {
         std.sys.Net.send(fd, std.bytes.of_str(who_request("events/stream", "who", "\"name\":\"who\",", headers)).view_of())?
         let out = std.bytes.Bytes.new()
@@ -111,8 +113,15 @@ priv fn open_who_stream(port: u16, ip: str) -> (i32, str) needs { std.sys.Net } 
             if n == 0 || text.contains("notifications/events/active") { break text }
         }
     }
-    let _ = std.os.into_raw(move fd)
-    (raw, got.ok() ?? "")
+    (.Some(move fd), got.ok() ?? "")
+}
+
+/// Closes `fd`, if it was opened.
+priv fn close_opened(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f),
+        .None => {},
+    }
 }
 
 test "clients: past max_streams_per_client a client's next stream is -32025; others, and anonymous ones, aren't" {
@@ -121,20 +130,20 @@ test "clients: past max_streams_per_client a client's next stream is -32025; oth
         let (first, refused, other, anon_a, anon_b, after) = with_config(config) { port =>
             let (a, first) = open_who_stream(port, "203.0.113.1")
             let (b, refused) = open_who_stream(port, "203.0.113.1")
-            close_raw(b)
+            close_opened(move b)
             let (c, other) = open_who_stream(port, "203.0.113.2")
-            close_raw(c)
+            close_opened(move c)
             let (d, anon_a) = open_who_stream(port, "")
             let (e, anon_b) = open_who_stream(port, "")
-            close_raw(d)
-            close_raw(e)
+            close_opened(move d)
+            close_opened(move e)
             // Once its stream closes, the client may open another. pkg/http keeps a worker
             // route open past the client's FIN (anomalyco/blood#7369): the server finds out at
             // the first keep-alive comment that fails, within about one `keep_alive_ms`.
-            close_raw(a)
+            close_opened(move a)
             std.sys.Clock.sleep(std.time.millis(1_000))
             let (f, after) = open_who_stream(port, "203.0.113.1")
-            close_raw(f)
+            close_opened(move f)
             (first, refused, other, anon_a, anon_b, after)
         }?
         assert first.contains("notifications/events/active")
