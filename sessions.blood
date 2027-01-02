@@ -43,8 +43,9 @@ pub struct mcpx.Answer {
 /// What a 2025-11-25 session may hold, and how long it and its streams last. `0` is no limit.
 @derive(Copy, Eq, std.Show)
 pub struct mcpx.SessionLimits {
-    /// Sessions open at once. Opening one more ends the one unused longest, preferring one with
-    /// no open stream and no running request.
+    /// Sessions open at once. Over HTTP, an `initialize` past it ends the session its own client
+    /// (`mcpx.client_key`) used least recently, preferring one with no open stream and no
+    /// running request, and is refused when that client holds none.
     pub max_sessions: u64 = 1_000
     /// How long a session lasts with no request, no open stream and no running request.
     pub idle_ms: u64 = 1_800_000
@@ -57,6 +58,10 @@ pub struct mcpx.SessionLimits {
     /// The messages kept for resumes, in bytes, across every session's streams. A stream whose
     /// next message doesn't fit can't be resumed.
     pub max_backlog_bytes: u64 = 16_777_216
+    /// Streams one session holds at once: its requests' SSE streams (those waiting for a resume
+    /// included) and its standalone `GET` stream. Past it, a request that would open one is
+    /// refused (`mcpx.Sessions.open_request_stream`).
+    pub max_streams: u64 = 32
 }
 
 /// The limits of the stdio session: one that never expires.
@@ -83,6 +88,10 @@ priv struct SessionState {
     responses: Map<str, str> = Map.new()
     /// Ids (JSON text) of the client's requests it cancelled, oldest first.
     cancelled: Vec<str> = []
+    /// The client key it was opened for (`open_for`), or `""`.
+    client: str = ""
+    /// Its streams, so that ending it doesn't look through every stream.
+    streams: Set<u64> = Set.new()
 }
 
 priv struct StreamState {
@@ -172,6 +181,8 @@ priv struct State {
     stream_tasks: Map<u64, str> = Map.new()
     stream_principals: Map<u64, str> = Map.new()
     next_stream: u64 = 1
+    /// The sessions opened for each client key (`open_for`).
+    by_client: Map<str, Set<str>> = Map.new()
 }
 
 /// Events a reconnecting client hasn't seen, and whether the stream is finished.
@@ -190,6 +201,11 @@ pub shareable service mcpx.Sessions {
     /// Opens `session` with `limits`. First it ends the sessions and streams whose time is up
     /// (`sweep`), and, with `limits.max_sessions` open, the one unused longest.
     fn open(session: str, limits: mcpx.SessionLimits);
+    /// Opens `session` with `limits` for `client` (`mcpx.client_key`). With `limits.max_sessions`
+    /// open, it first ends the session of `client` unused longest, preferring one that isn't
+    /// busy; when `client` holds none, it opens nothing and answers `false`. It doesn't sweep:
+    /// the transport's sweeper does, once a second.
+    fn open_for(session: str, limits: mcpx.SessionLimits, client: str) -> bool;
     /// Ends `session` and its streams, and forgets what it held. Answers whether it existed.
     fn close(session: str) -> bool;
     fn exists(session: str) -> bool;
@@ -219,6 +235,9 @@ pub shareable service mcpx.Sessions {
     fn subscribers(uri: str) -> Vec<str>;
     /// A new stream for `session`, writing to `sink`.
     fn open_stream(session: str, sink: mcpx.Sink) -> u64;
+    /// `open_stream` for a request on `session`, or `0` when the session doesn't exist or holds
+    /// its `max_streams` already.
+    fn open_request_stream(session: str, sink: mcpx.Sink) -> u64;
     /// Makes `stream` the session's standalone stream (an SSE GET without `Last-Event-ID`),
     /// which can't be resumed, so keeps no messages.
     fn set_standalone(session: str, stream: u64);
@@ -344,6 +363,23 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
             s.sessions.insert(session.clone(), SessionState { limits, last_ns: now })
         }
     }
+    fn open_for(session: str, limits: mcpx.SessionLimits, client: str) -> bool {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            mcpx.close_session(mut s, session)
+            if limits.max_sessions > 0 {
+                while s.sessions.len() >= limits.max_sessions {
+                    let .Some(oldest) = mcpx.least_used_of(s, client) else { return false }
+                    mcpx.close_session(mut s, oldest)
+                }
+            }
+            s.sessions.insert(session.clone(), SessionState { limits, last_ns: now, client: client.clone() })
+            let mine = s.by_client.remove(client) ?? Set.new()
+            let _ = mine.insert(session.clone())
+            s.by_client.insert(client.clone(), mine)
+            true
+        }
+    }
     fn close(session: str) -> bool {
         std.sync.Shared.with_mutex(state) { mut s => mcpx.close_session(mut s, session) }
     }
@@ -447,10 +483,14 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
     }
     fn open_stream(session: str, sink: mcpx.Sink) -> u64 {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let id = s.next_stream
-            s.next_stream += 1
-            s.streams.insert(id, StreamState { session: session.clone(), sink })
-            id
+            mcpx.new_stream(mut s, session, sink)
+        }
+    }
+    fn open_request_stream(session: str, sink: mcpx.Sink) -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.sessions.get_view(session) else { return 0u64 }
+            if st.limits.max_streams > 0 && st.streams.len() >= st.limits.max_streams { return 0u64 }
+            mcpx.new_stream(mut s, session, sink)
         }
     }
     fn set_standalone(session: str, stream: u64) {
@@ -941,23 +981,42 @@ priv fn mcpx.fits(st: SessionState, bytes: u64) -> bool {
     st.limits.max_session_bytes == 0 || bytes <= st.limits.max_session_bytes
 }
 
+/// A new stream for `session` (or `""`), writing to `sink`: its id.
+priv fn mcpx.new_stream(mut s: State, session: str, sink: mcpx.Sink) -> u64 {
+    let id = s.next_stream
+    s.next_stream += 1
+    s.streams.insert(id, StreamState { session: session.clone(), sink })
+    if s.sessions.remove(session) is .Some(owner) {
+        let _ = owner.streams.insert(id)
+        s.sessions.insert(session.clone(), owner)
+    }
+    id
+}
+
 /// Forgets `stream` and what's kept for it.
 priv fn mcpx.forget_stream(mut s: State, stream: u64) {
-    if s.streams.remove(stream) is .Some(st) { s.backlog_bytes -= st.held }
+    if s.streams.remove(stream) is .Some(st) {
+        s.backlog_bytes -= st.held
+        if s.sessions.remove(st.session) is .Some(owner) {
+            let _ = owner.streams.remove(stream)
+            s.sessions.insert(st.session.clone(), owner)
+        }
+    }
     let _ = s.listeners.remove(stream)
     let _ = s.stream_tasks.remove(stream)
     let _ = s.stream_principals.remove(stream)
 }
 
 /// Ends `session`: forgets it, what it held, and its streams. Answers whether it existed.
+/// Looks at the session's own streams only, so an unknown id costs no scan.
 priv fn mcpx.close_session(mut s: State, session: str) -> bool {
-    let existed = s.sessions.remove(session).is_some()
-    let gone: Vec<u64> = []
-    for id in s.streams.keys_view() {
-        if s.streams.get_view(id) is .Some(st) && st.session == session { gone.push(id) }
+    let .Some(st) = s.sessions.remove(session) else { return false }
+    for id in st.streams.items() { mcpx.forget_stream(mut s, id) }
+    if s.by_client.remove(st.client) is .Some(mine) {
+        let _ = mine.remove(session)
+        if !mine.is_empty() { s.by_client.insert(st.client.clone(), mine) }
     }
-    for id in gone { mcpx.forget_stream(mut s, id) }
-    existed
+    true
 }
 
 /// Drops what `stream` keeps for a resume, which it can't have any more.
@@ -1008,14 +1067,47 @@ priv fn mcpx.least_used(s: State) -> Option<str> {
     }
 }
 
+/// Whether any of the session's streams has a connected client or a running request.
+priv fn mcpx.session_busy(s: State, session: SessionState) -> bool {
+    for id in session.streams.items_view() {
+        let .Some(st) = s.streams.get_view(id) else { continue }
+        if st.idle_since.is_none() && (!st.done || st.sink is .Sse | .Events | .Reply) { return true }
+    }
+    false
+}
+
+/// `least_used` among the sessions opened for `client`: it looks at those and their streams only.
+priv fn mcpx.least_used_of(s: State, client: str) -> Option<str> {
+    let .Some(mine) = s.by_client.get_view(client) else { return .None }
+    let best: Option<(str, bool, u64)> = .None
+    for id in mine.items_view() {
+        let .Some(st) = s.sessions.get_view(id) else { continue }
+        if st.limits.idle_ms == 0 { continue }
+        let is_busy = mcpx.session_busy(s, st)
+        let better = match best {
+            .Some((_, b, at)) => (b && !is_busy) || (b == is_busy && st.last_ns < at),
+            .None => true,
+        }
+        if better { best = .Some((id.clone(), is_busy, st.last_ns)) }
+    }
+    match best {
+        .Some((id, _, _)) => .Some(id),
+        .None => .None,
+    }
+}
+
 /// Ends the sessions idle past their `idle_ms`, and drops sessions' streams whose connection
 /// ended `resume_ms` ago, or that can't be resumed.
 priv fn mcpx.sweep_state(mut s: State, now: u64) {
     let stale: Vec<u64> = []
     for id in s.streams.keys_view() {
         let .Some(st) = s.streams.get_view(id) else { continue }
-        let .Some(owner) = s.sessions.get_view(st.session) else { continue }
         let .Some(since) = st.idle_since else { continue }
+        let .Some(owner) = s.sessions.get_view(st.session) else {
+            // Its session ended while the stream was being opened: nothing can resume it.
+            if !st.session.is_empty() { stale.push(id) }
+            continue
+        }
         let window = std.u64.saturating_mul(1_000_000, owner.limits.resume_ms)
         if !st.resumable || (window > 0 && std.u64.saturating_sub(now, since) >= window) { stale.push(id) }
     }

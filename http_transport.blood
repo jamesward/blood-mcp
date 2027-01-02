@@ -55,6 +55,9 @@ pub struct mcpx.HttpConfig {
     /// The most `events/stream` and `subscriptions/listen` streams one identified client (see
     /// `mcpx.client_identified`) holds open at once. Past it, a client gets `-32025`.
     pub max_streams_per_client: u64 = 64
+    /// How many handlers may wait for a stream runner (beyond the `workers` running). Past it,
+    /// a request that needs one gets `503` with `Retry-After: 1`. At least `1`.
+    pub max_queued_jobs: u64 = 1_024
 }
 
 /// Who wins a tie on a route MCP shares with the program.
@@ -283,7 +286,7 @@ priv fn mcpx.serve_listener(server: mcpx.Server, config: mcpx.HttpConfig, auth: 
 
 priv fn mcpx.try_serve_listener(server: mcpx.Server, config: mcpx.HttpConfig, auth: Option<mcpx.AuthConfig>, listener: std.os.Fd) needs { mcpx.Features, mcpx.Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { mcpx.ServeError } {
     let webhook_workers = mcpx.Webhooks.workers()
-    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(std.num.max(1, config.max_queued_jobs))
     defer std.sync.Channel.release(move jobs)
     let table = std.sync.Shared.new_mutex<ConnTable>(ConnTable {})
     defer std.sync.Shared.release_mutex(move table)
@@ -455,6 +458,11 @@ priv fn mcpx.run_job(job: Job, pushes: std.sync.Shared<std.sync.Mutex<PushTable>
             if mcpx.Sessions.peer_gone(stream) && !mcpx.Sessions.backlog(stream, 0).known { mcpx.Sessions.drop_stream(stream) }
         },
         .Modern { server, stream, msg, meta, streaming } => {
+            // Its client went away while it waited: cancelled before it ran.
+            if mcpx.Sessions.peer_gone(stream) || !mcpx.Sessions.backlog(stream, 0).known {
+                if streaming { mcpx.Sessions.drop_stream(stream) } else { mcpx.Sessions.let_go(stream) }
+                return
+            }
             let reply = mcpx.handle_modern(server, stream, msg, meta)
             if streaming {
                 if reply.status != 0 { let _ = mcpx.Sessions.emit(stream, reply.body) }
@@ -534,7 +542,15 @@ priv fn mcpx.push_clock(jobs: std.sync.Channel<Job>, pushes: std.sync.Shared<std
                 t.subs.insert(stream, e)
                 due
             }
-            if due { let _ = jobs.send(Job.PushStep { stream }) }
+            // With the queue full, the step waits for a later tick.
+            if due && jobs.try_send(Job.PushStep { stream }).is_err() {
+                std.sync.Shared.with_mutex(pushes) { mut t =>
+                    if t.subs.remove(stream) is .Some(e) {
+                        e.busy = false
+                        t.subs.insert(stream, e)
+                    }
+                }
+            }
         }
     }
 }
@@ -697,6 +713,14 @@ priv layer McpExchange(server: mcpx.Server, config: mcpx.HttpConfig, auth: Optio
         http.Exchange.routes(mut b)?
         mcpx.add_routes(mut b, config, auth)?
     }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let program = http.Exchange.check_head(meta, req)
+        if program is .Reply(_) || !mcpx.is_mcp_request(config, req) { return program }
+        match mcpx.refuse_head(config, auth, mcpx.head_request_of(req)) {
+            .Some(r) => http.ExchangeHeadVerdict.Reply(r),
+            .None => program,
+        }
+    }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if !mcpx.is_mcp_request(config, req) { return http.Exchange.handle(meta, mut req, body) }
         let w = Wiring { config: config.clone(), auth: auth.clone(), conn: mcpx.conn_key(shard, meta.conn_id) }
@@ -768,6 +792,13 @@ priv struct HttpRequest {
 }
 
 priv fn mcpx.request_of(req: http.Request) -> HttpRequest {
+    let r = mcpx.head_request_of(req)
+    r.body = std.text.from_utf8_lossy(req.body_bytes())
+    r
+}
+
+/// `request_of` without the body, which `check_head` doesn't have yet.
+priv fn mcpx.head_request_of(req: http.Request) -> HttpRequest {
     let rx = req.rx.view_of()
     let head = req.head()
     let headers = mcpx.header_lines(mcpx.span_text(rx, head.headers))
@@ -784,7 +815,7 @@ priv fn mcpx.request_of(req: http.Request) -> HttpRequest {
         session: mcpx.header_in(headers, "mcp-session-id"),
         protocol: mcpx.header_in(headers, "mcp-protocol-version"),
         last_event_id: mcpx.header_in(headers, "last-event-id"),
-        body: std.text.from_utf8_lossy(req.body_bytes()),
+        body: "",
         headers,
     }
 }
@@ -831,7 +862,11 @@ priv fn mcpx.respond_plain(status: u16, text: str, headers: str) -> http.Outcome
 
 /// An HTTP error whose body is a JSON-RPC error response without an id.
 priv fn mcpx.respond_rpc_error(status: u16, e: jsonrpc.RpcError, headers: str) -> http.Outcome {
-    mcpx.respond_with(status, "application/json", mcpx.error_response("null", e), headers)
+    http.Outcome.Reply(mcpx.rpc_error_response(status, e, headers))
+}
+
+priv fn mcpx.rpc_error_response(status: u16, e: jsonrpc.RpcError, headers: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: headers.clone(), body: http.Body.Text(mcpx.error_response("null", e)) }
 }
 
 /// An SSE response sent from `stream`'s outbox.
@@ -902,16 +937,7 @@ priv fn mcpx.respond(server: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>, t
         return mcpx.respond_with(200, "application/json", mcpx.resource_metadata(a), "Access-Control-Allow-Origin: *\r\n")
     }
     if !mcpx.is_endpoint(config, req.path) { return mcpx.respond_plain(404, "not found", "") }
-    if !mcpx.host_allowed(config, mcpx.host_of_authority(req.host)) {
-        return mcpx.respond_rpc_error(403, jsonrpc.RpcError.invalid_request_msg("Host not allowed"), "")
-    }
-    let origin_host = match try std.url.parse(req.origin) {
-        .Ok(u) => u.host.clone(),
-        .Err(_) => "",
-    }
-    if !req.origin.is_empty() && !mcpx.host_allowed(config, origin_host) {
-        return mcpx.respond_rpc_error(403, jsonrpc.RpcError.invalid_request_msg("Origin not allowed"), "")
-    }
+    if mcpx.foreign_host(config, req) is .Some(r) { return http.Outcome.Reply(r) }
     if !(req.method is .Post) && !req.protocol.is_empty() && !mcpx.supports_version(req.protocol) {
         return mcpx.respond_rpc_error(400, jsonrpc.RpcError.invalid_request_msg("unsupported MCP-Protocol-Version: ${req.protocol}"), "")
     }
@@ -920,11 +946,7 @@ priv fn mcpx.respond(server: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>, t
             let checked = try mcpx.authorize(a, mcpx.header_of(req, "authorization") ?? "")
             match checked {
                 .Ok(p) => std.json.encode(p),
-                .Err(e) => {
-                    let status = mcpx.auth_status(e)
-                    let code = if status == 403 { mcpx.FORBIDDEN } else { mcpx.UNAUTHORIZED }
-                    return mcpx.respond_rpc_error(status, jsonrpc.RpcError { code, message: std.text.show(e) }, "WWW-Authenticate: ${mcpx.auth_challenge(a, e)}\r\n")
-                },
+                .Err(e) => return http.Outcome.Reply(mcpx.auth_refusal(a, e)),
             }
         },
         .None => "",
@@ -946,6 +968,42 @@ priv fn mcpx.respond(server: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>, t
             }
         },
         _ => mcpx.respond_plain(405, "method not allowed", "Allow: GET, POST, DELETE\r\n"),
+    }
+}
+
+/// `403` when `req`'s `Host` or `Origin` names a host `config` doesn't allow.
+priv fn mcpx.foreign_host(config: mcpx.HttpConfig, req: HttpRequest) -> Option<http.Response> {
+    if !mcpx.host_allowed(config, mcpx.host_of_authority(req.host)) {
+        return .Some(mcpx.rpc_error_response(403, jsonrpc.RpcError.invalid_request_msg("Host not allowed"), ""))
+    }
+    let origin_host = match try std.url.parse(req.origin) {
+        .Ok(u) => u.host.clone(),
+        .Err(_) => "",
+    }
+    if !req.origin.is_empty() && !mcpx.host_allowed(config, origin_host) {
+        return .Some(mcpx.rpc_error_response(403, jsonrpc.RpcError.invalid_request_msg("Origin not allowed"), ""))
+    }
+    .None
+}
+
+/// The answer to a request `auth` refuses: `e`'s status, and its `WWW-Authenticate` challenge.
+priv fn mcpx.auth_refusal(a: mcpx.AuthConfig, e: mcpx.AuthError) -> http.Response {
+    let status = mcpx.auth_status(e)
+    let code = if status == 403 { mcpx.FORBIDDEN } else { mcpx.UNAUTHORIZED }
+    mcpx.rpc_error_response(status, jsonrpc.RpcError { code, message: std.text.show(e) }, "WWW-Authenticate: ${mcpx.auth_challenge(a, e)}\r\n")
+}
+
+/// What `check_head` answers an MCP request with before its body is read, or `None` to read it:
+/// with `auth`, a request from a foreign host, or without a bearer token, gets what `respond`
+/// would answer. The token itself is checked on a worker, since checking it may block.
+priv fn mcpx.refuse_head(config: mcpx.HttpConfig, auth: Option<mcpx.AuthConfig>, req: HttpRequest) -> Option<http.Response> {
+    let .Some(a) = auth else { return .None }
+    if !mcpx.is_endpoint(config, req.path) { return .None }
+    if mcpx.foreign_host(config, req) is .Some(r) { return .Some(r) }
+    let bearer = try mcpx.bearer_token(mcpx.header_of(req, "authorization") ?? "")
+    match bearer {
+        .Ok(_) => .None,
+        .Err(e) => .Some(mcpx.auth_refusal(a, e)),
     }
 }
 
@@ -973,7 +1031,10 @@ priv fn mcpx.respond_post(base: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>
         let session = mcp.http.mint_session_id() catch {
             e => return mcpx.respond_rpc_error(503, jsonrpc.RpcError.internal_error("no randomness for a session id: ${std.text.show(e)}"), "")
         }
-        mcpx.Sessions.open(session, config.sessions)
+        // Past `max_sessions`, the client makes room among its own sessions, or gets none.
+        if !mcpx.Sessions.open_for(session, config.sessions, client) {
+            return mcpx.respond_rpc_error(503, jsonrpc.RpcError.internal_error("too many sessions"), "Retry-After: 1\r\n")
+        }
         if !principal.is_empty() { mcpx.Sessions.set_principal(session, 0, principal) }
         let _ = mcpx.Sessions.set_agent(session, "", mcpx.header_of(req, "user-agent") ?? "")
         let reply = mcpx.handle_from(server, session, 0, msg, client)
@@ -1000,12 +1061,31 @@ priv fn mcpx.respond_post(base: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>
     }
     // An SSE stream: prime it, and let a runner run the handler, which sends what it needs to,
     // then the response.
-    let stream = mcpx.Sessions.open_stream(req.session, .Sse)
+    let stream = mcpx.Sessions.open_request_stream(req.session, .Sse)
+    if stream == 0 { return mcpx.respond_session_streams_exhausted(config, msg.id) }
     let _ = mcpx.Sessions.send_raw(stream, http.format_sse_event(.None, .Some(mcpx.event_id(stream, 0)), "", .Some(config.retry_ms)))
     mcpx.Sessions.set_ping(stream, ": ping\n\n", config.keep_alive_ms)
     mcpx.track(table, w.conn, stream, .Legacy)
-    let _ = jobs.send(Job.Legacy { server: move server, session: req.session.clone(), stream, msg: msg.clone(), client: client.clone() })
+    if jobs.try_send(Job.Legacy { server: move server, session: req.session.clone(), stream, msg: msg.clone(), client: client.clone() }).is_err() {
+        mcpx.untrack(table, w.conn)
+        mcpx.Sessions.drop_stream(stream)
+        return mcpx.respond_busy(msg.id)
+    }
     mcpx.respond_stream(stream)
+}
+
+/// The answer to a request no stream runner can take: every `workers` runner is busy and
+/// `max_queued_jobs` handlers wait already.
+priv fn mcpx.respond_busy(id: str) -> http.Outcome {
+    let e = jsonrpc.RpcError.internal_error("the server is busy: try again")
+    mcpx.respond_with(503, "application/json", mcpx.error_response(if id.is_empty() { "null" } else { id }, e), "Retry-After: 1\r\n")
+}
+
+/// The answer to a request past its session's `SessionLimits.max_streams`: `429` with
+/// `-32025` (`ResourceExhausted`, limit `streamsPerSession`), as past `max_streams_per_client`.
+priv fn mcpx.respond_session_streams_exhausted(config: mcpx.HttpConfig, id: str) -> http.Outcome {
+    let e = mcpx.EventError.ResourceExhausted { limit: "streamsPerSession", max: config.sessions.max_streams }.rpc()
+    mcpx.respond_with(429, "application/json", mcpx.error_response(if id.is_empty() { "null" } else { id }, e), "Retry-After: 1\r\n")
 }
 
 /// Whether `reply`, a JSON-RPC response, is an error.
@@ -1043,7 +1123,8 @@ priv fn mcpx.respond_get(w: Wiring, table: std.sync.Shared<std.sync.Mutex<ConnTa
         mcpx.track(table, w.conn, stream, .Legacy)
         return mcpx.respond_stream(stream)
     }
-    let stream = mcpx.Sessions.open_stream(req.session, .Sse)
+    let stream = mcpx.Sessions.open_request_stream(req.session, .Sse)
+    if stream == 0 { return mcpx.respond_session_streams_exhausted(w.config, "") }
     mcpx.Sessions.set_standalone(req.session, stream)
     let _ = mcpx.Sessions.send_raw(stream, http.format_sse_event(.None, .Some(mcpx.event_id(stream, 0)), "", .Some(w.config.retry_ms)))
     mcpx.Sessions.set_ping(stream, ": ping\n\n", w.config.keep_alive_ms)

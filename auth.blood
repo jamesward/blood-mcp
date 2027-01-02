@@ -124,11 +124,7 @@ priv fn mcpx.canonical_resource(s: str) -> str {
 
 /// Checks a request's `Authorization` header against `auth`: the token's principal, or why not.
 pub fn mcpx.authorize(auth: mcpx.AuthConfig, header: str) -> mcpx.Principal needs { mcpx.TokenVerifier } fails { mcpx.AuthError } {
-    let value = header.trim()
-    if value.is_empty() { fail mcpx.AuthError.Missing }
-    if value.len() <= 7 || !value.is_char_boundary(7) || value[0..7].lower() != "bearer " { fail mcpx.AuthError.Invalid { detail: "the Authorization header must use the Bearer scheme" } }
-    let token = value[7..value.len()].trim()
-    if token.is_empty() { fail mcpx.AuthError.Invalid { detail: "the bearer token is empty" } }
+    let token = mcpx.bearer_token(header)?
     let p = mcpx.TokenVerifier.verify(token)?
     let for_us = for a in p.audience {
         if mcpx.same_resource(a, auth.resource) { break true }
@@ -138,6 +134,17 @@ pub fn mcpx.authorize(auth: mcpx.AuthConfig, header: str) -> mcpx.Principal need
         if !p.scopes.contains(s) { fail mcpx.AuthError.InsufficientScope }
     }
     p
+}
+
+/// The token of an `Authorization` header's `Bearer` credentials, unverified: `Missing` when
+/// the header is empty, `Invalid` when it isn't the Bearer scheme or has no token.
+pub fn mcpx.bearer_token(header: str) -> str fails { mcpx.AuthError } {
+    let value = header.trim()
+    if value.is_empty() { fail mcpx.AuthError.Missing }
+    if value.len() <= 7 || !value.is_char_boundary(7) || value[0..7].lower() != "bearer " { fail mcpx.AuthError.Invalid { detail: "the Authorization header must use the Bearer scheme" } }
+    let token = value[7..value.len()].trim()
+    if token.is_empty() { fail mcpx.AuthError.Invalid { detail: "the bearer token is empty" } }
+    token
 }
 
 /// The HTTP status for `e`: 403 for a missing scope, 503 when the verifier couldn't decide,
@@ -211,18 +218,120 @@ pub struct mcpx.IntrospectionConfig {
     /// For tests and local authorization servers only.
     pub allow_http: bool = false
     pub allow_private: bool = false
+    /// How long the answer for an active token is reused, at most: never past the token's
+    /// `exp`. An inactive or expired token's refusal is reused for 5 s. `0` asks every time.
+    pub cache_ms: u64 = 60_000
+    /// The most answers kept. Past it, the one stored first is dropped. `0` keeps none.
+    pub cache_entries: u64 = 10_000
+    /// Introspection calls running at once. A token that would need one more is refused as
+    /// `Unavailable` (`503`) at once, instead of holding a worker while it waits. `0` is no
+    /// limit.
+    pub max_concurrent: u64 = 4
+}
+
+/// How long an inactive or expired token's refusal is reused.
+priv const INACTIVE_CACHE_NS: u64 = 5_000_000_000
+
+/// What `mcpx.TokenVerifier.Introspection` remembers: answers by the SHA-256 of their token
+/// (never the token itself), and the calls running.
+priv struct IntrospectionCache {
+    entries: Map<str, CachedToken> = Map.new()
+    /// Keys in the order they were first stored, from `head` on.
+    order: Vec<str> = []
+    head: u64 = 0
+    in_flight: u64 = 0
+}
+
+priv struct CachedToken {
+    outcome: Result<mcpx.Principal, mcpx.AuthError>
+    /// Until when (`std.sys.Clock.now` nanoseconds) it's reused.
+    until_ns: u64
+}
+
+/// What a verification does next.
+priv enum CacheStep {
+    /// Reuses an answer.
+    Hit(Result<mcpx.Principal, mcpx.AuthError>)
+    /// Asks the authorization server: a call slot is taken.
+    Call
+    /// Every call slot is taken.
+    Busy
+}
+
+/// Looks up `key` at `now`, or takes a call slot for it.
+priv fn mcpx.cache_begin(mut c: IntrospectionCache, key: str, now: u64, max_concurrent: u64) -> CacheStep {
+    if c.entries.get_view(key) is .Some(e) && now < e.until_ns { return CacheStep.Hit(e.outcome.clone()) }
+    if max_concurrent > 0 && c.in_flight >= max_concurrent { return CacheStep.Busy }
+    c.in_flight += 1
+    CacheStep.Call
+}
+
+/// Gives back a call slot, and keeps `outcome` for `key` as `config` says. `now` is
+/// `std.sys.Clock.now()` and `wall_s` the Unix time, both from when the answer came.
+priv fn mcpx.cache_end(mut c: IntrospectionCache, config: mcpx.IntrospectionConfig, key: str, outcome: Result<mcpx.Principal, mcpx.AuthError>, now: u64, wall_s: i64) {
+    if c.in_flight > 0 { c.in_flight -= 1 }
+    if config.cache_ms == 0 || config.cache_entries == 0 { return }
+    let keep_ns = match outcome {
+        .Ok(p) => {
+            let most = std.u64.saturating_mul(config.cache_ms, 1_000_000)
+            if p.expires_at <= 0 {
+                most
+            } else if p.expires_at <= wall_s {
+                0
+            } else {
+                std.num.min(most, std.u64.saturating_mul((p.expires_at - wall_s).to_u64(), 1_000_000_000))
+            }
+        },
+        .Err(.Invalid { .. } | .Expired) => INACTIVE_CACHE_NS,
+        // The authorization server couldn't say: ask again next time.
+        .Err(_) => 0,
+    }
+    if keep_ns == 0 { return }
+    // A key stored again keeps its place in `order`.
+    if !c.entries.contains(key) { c.order.push(key.clone()) }
+    c.entries.insert(key.clone(), CachedToken { outcome: outcome.clone(), until_ns: now + keep_ns })
+    while c.entries.len() > config.cache_entries && c.head < c.order.len() {
+        let _ = c.entries.remove(c.order[c.head])
+        c.head += 1
+    }
+    if c.head > 0 && c.head >= c.order.len() / 2 {
+        c.order = c.order.slice(c.head, c.order.len())
+        c.head = 0
+    }
+}
+
+/// The cache key of `token`: its SHA-256, in hex.
+priv fn mcpx.token_key(token: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(token).view_of()))
 }
 
 /// Asks the authorization server about each token (RFC 7662): a token is accepted only when
 /// the answer says `"active": true` and its `exp`, when given, hasn't passed. Its `sub`,
-/// `client_id`, `scope`, `aud`, `iss` and `exp` become the principal. Every request costs a
-/// round trip to the authorization server; nothing is cached.
+/// `client_id`, `scope`, `aud`, `iss` and `exp` become the principal.
+///
+/// Answers are kept by the SHA-256 of their token, as `config.cache_ms` and `cache_entries`
+/// say, and at most `config.max_concurrent` calls run at once: past it a token nothing is
+/// kept for is refused as `Unavailable`.
 pub layer mcpx.TokenVerifier.Introspection(config: mcpx.IntrospectionConfig): mcpx.TokenVerifier needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
+    let cache: std.sync.Shared<std.sync.Mutex<IntrospectionCache>> = std.sync.Shared.new_mutex<IntrospectionCache>(IntrospectionCache {})
+
     fn verify(token: str) -> mcpx.Principal fails { mcpx.AuthError } {
+        let key = mcpx.token_key(token)
+        let step = std.sync.Shared.with_mutex(cache) { mut c => mcpx.cache_begin(mut c, key, std.sys.Clock.now(), config.max_concurrent) }
+        match step {
+            .Hit(outcome) => return outcome?,
+            .Busy => fail mcpx.AuthError.Unavailable { detail: "too many token introspections at once" },
+            .Call => (),
+        }
         // TLS and name lookup are provided here: they can't be shared across workers.
         let answer = provide { http.tls.Live, http.DnsLookup } { try mcpx.introspect(config, token) }
-        let v = answer?
-        mcpx.introspected_principal(v, std.sys.Clock.wall().ns / 1_000_000_000)?
+        let wall_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let outcome: Result<mcpx.Principal, mcpx.AuthError> = match answer {
+            .Ok(v) => try mcpx.introspected_principal(v, wall_s),
+            .Err(e) => .Err(e),
+        }
+        std.sync.Shared.with_mutex(cache) { mut c => mcpx.cache_end(mut c, config, key, outcome, std.sys.Clock.now(), wall_s) }
+        outcome?
     }
 }
 
