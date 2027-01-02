@@ -375,7 +375,7 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
                 std.sync.Shared.with_mutex(state) { mut s => s.verified.insert(key.clone(), until) }
             }
         }
-        let first = try mcpx.read_events(mcpx.EventRequest { name: sub.name.clone(), arguments: sub.arguments.clone(), cursor: sub.cursor.clone(), max_age_ms: sub.max_age_ms, principal: caller.principal.clone(), client: client.clone() })
+        let first = try mcpx.read_events(mcpx.EventRequest { name: sub.name.clone(), arguments: sub.arguments.clone(), cursor: sub.cursor.clone(), max_age_ms: sub.max_age_ms, principal: caller.principal.clone(), client: client.clone(), http_request_id: caller.http_request_id.clone() })
         let read = match first {
             .Ok(r) => r,
             .Err(e) => fail e.rpc(),

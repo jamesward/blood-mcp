@@ -48,7 +48,7 @@ priv layer ClientEvents: mcpx.Events {
     fn validate(_name: str, _arguments: std.json.Value) fails { mcpx.EventError } {}
     fn check(req: mcpx.EventRequest) -> mcpx.EventBatch fails { mcpx.EventError } {
         if req.cursor.is_none() { return mcpx.EventBatch { cursor: .Some("0") } }
-        mcpx.EventBatch { events: [mcpx.EventEmit { data: "{\"client\":${std.json.encode(req.client)}}" }], cursor: .Some("1") }
+        mcpx.EventBatch { events: [mcpx.EventEmit { data: "{\"client\":${std.json.encode(req.client)},\"request_id\":${std.json.encode(req.http_request_id)}}" }], cursor: .Some("1") }
     }
 }
 
@@ -73,7 +73,7 @@ test "clients: tools and Events checks see the client: its IP behind a trusted p
         }?
         assert modern.body.contains("client=ip:203.0.113.9 endpoint=")
         assert legacy.body.contains("client=ip:203.0.113.9 endpoint=")
-        assert poll.body.contains("\"data\":{\"client\":\"ip:203.0.113.9\"}")
+        assert poll.body.contains("\"data\":{\"client\":\"ip:203.0.113.9\",\"request_id\":\"\"}")
         // Without a trusted proxy the header is the client's to write, so it's ignored.
         let (spoofed, session, by_session) = with_config(mcpx.HttpConfig { workers: 4 }) { port =>
             let spoofed = exchange(port, who_request("tools/call", "whoami", "\"name\":\"whoami\",", "X-Forwarded-For: 203.0.113.9\r\n"))
@@ -154,5 +154,18 @@ test "clients: past max_streams_per_client a client's next stream is -32025; oth
         assert anon_a.contains("notifications/events/active")
         assert anon_b.contains("notifications/events/active")
         assert after.contains("notifications/events/active")
+    }
+}
+
+test "clients: an Events check sees the HTTP request's X-Request-ID, and none without it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ClientFeatures } {
+        let id = "0f8e2b7c-4d1a-4c3e-9b5f-6a7d8e9f0a1b"
+        let (with_id, without) = with_config(mcpx.HttpConfig { workers: 4 }) { port =>
+            let with_id = exchange(port, who_request("events/poll", "who", "\"name\":\"who\",\"cursor\":\"0\",", "X-Request-ID: ${id}\r\n"))
+            let without = exchange(port, who_request("events/poll", "who", "\"name\":\"who\",\"cursor\":\"0\",", ""))
+            (with_id, without)
+        }?
+        assert with_id.body.contains("\"request_id\":\"${id}\"")
+        assert without.body.contains("\"request_id\":\"\"")
     }
 }
