@@ -215,6 +215,7 @@ On 2026-07-28:
 | `SessionLimits` field | Default | Meaning |
 |---|---|---|
 | `max_sessions` | `1000` | Sessions open at once. An `initialize` past it ends the session its own client (see [Who the client is](#who-the-client-is)) used least recently, preferring one with no open stream and no running request. When that client holds none, it gets `503` with `Retry-After: 1`, and no other client's session ends. Clients nothing identifies all share one key, so they still push out each other's sessions. An `initialize` that fails starts no session. |
+| `max_sessions_each` | `0` | Sessions one client holds at once; `0` is no limit. An `initialize` past it ends that client's session used least recently, as past `max_sessions`, so that one client can't hold every session and leave the others a `503`. A public server sets it. |
 | `idle_ms` | `1800000` | How long a session lasts with no request, no open stream and no running request. |
 | `max_session_bytes` | 64 KiB | What one session keeps from its client: its capabilities, `clientInfo.name` and `User-Agent`, the URIs it subscribed to, and the ids of requests it cancelled. An `initialize` or `resources/subscribe` that doesn't fit gets `-32602`; the oldest cancellations are forgotten. |
 | `resume_ms` | `60000` | How long a request's stream waits for a `Last-Event-ID` resume once its connection has ended. Then it's dropped, and a resume gets `404`. |
@@ -990,7 +991,7 @@ blood check && blood lint
 | `client_events_tests.blood` | The Events client against this server |
 | `events_interop_tests.blood` | AI SDK, TanStack AI, Mastra and the Python SDK's Events client, over webhooks (Docker) |
 | `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by resetting or closing the connection, keep-alive comments and the switch of a slow JSON answer to SSE, idle keep-alive connections that hold no worker, `max_connections`, `max_sessions` and `resume_ms` over HTTP, mounting in a site's routes (shared `GET /`, `Accept` ranking, the site's `check_head`, a clashing `POST`) |
-| `adversarial_server_tests.blood` | The server under hostile clients: `max_queued_jobs`, a 2026-07-28 job dropped when its client left, `max_streams`, the bearer check before the body, `max_sessions` per client, the introspection cache |
+| `adversarial_server_tests.blood` | The server under hostile clients: `max_queued_jobs`, a 2026-07-28 job dropped when its client left, `max_streams`, the bearer check before the body, `max_sessions` per client, `max_sessions_each`, the introspection cache |
 | `sessions_tests.blood` | Session limits on a test clock: `max_sessions`, idle expiry, `max_session_bytes`, responses kept only while awaited, what `close` forgets, `resume_ms`, `max_backlog_bytes`, standalone streams keeping nothing |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |

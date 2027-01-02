@@ -94,7 +94,7 @@ Reviewed adversarially in 2027-01 (`adversarial_tests.blood` and `adversarial_{c
 - `requestState`'s MAC covers the caller, method, target and issue time, and expires after `Server.request_state_ttl_ms`.
 - The stream-runner queue is bounded (`HttpConfig.max_queued_jobs`; full answers 503 and undoes the request's stream), and so are a session's streams (`SessionLimits.max_streams`). A 2026-07-28 job whose client has gone is dropped before its handler runs.
 - With `auth`, `check_head` refuses a request without a Bearer `Authorization` before its body is read.
-- `initialize` at `max_sessions` evicts only a session of the same client, else answers 503.
+- `initialize` at `max_sessions` evicts only a session of the same client, else answers 503. `max_sessions_each` (off by default) caps one client's sessions, so that one can't hold all of `max_sessions`.
 - Introspection answers are cached only under the token's SHA-256, and at most `IntrospectionConfig.max_concurrent` calls run at once.
 - Webhook workers take turns between clients, with at most `WebhookConfig.max_in_flight_per_host` POSTs on one host.
 

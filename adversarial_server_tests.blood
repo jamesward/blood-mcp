@@ -196,6 +196,20 @@ test "adversarial server: past max_sessions an initialize ends only its own clie
     }
 }
 
+test "adversarial server: one client can't hold every session, and makes room among its own" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        let limits = mcpx.SessionLimits { max_sessions: 4, max_sessions_each: 2 }
+        for name in ["m1", "m2", "m3", "m4", "m5"] {
+            assert mcpx.Sessions.open_for(name, limits, "user:mallory")
+            wait_ms(10)
+        }
+        // Only the latest two are hers, and the others still have room.
+        assert !mcpx.Sessions.exists("m3") && mcpx.Sessions.exists("m4") && mcpx.Sessions.exists("m5")
+        assert mcpx.Sessions.open_for("a1", limits, "user:ada") && mcpx.Sessions.open_for("b1", limits, "ip:2")
+        assert mcpx.Sessions.exists("a1") && mcpx.Sessions.exists("b1") && mcpx.Sessions.exists("m5")
+    }
+}
+
 test "adversarial server: sessions per client, and an unknown id closes nothing" {
     provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
         let limits = mcpx.SessionLimits { max_sessions: 2, max_streams: 1 }

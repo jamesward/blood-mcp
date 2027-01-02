@@ -47,6 +47,10 @@ pub struct mcpx.SessionLimits {
     /// (`mcpx.client_key`) used least recently, preferring one with no open stream and no
     /// running request, and is refused when that client holds none.
     pub max_sessions: u64 = 1_000
+    /// Sessions that one client (`mcpx.client_key`) holds at once. Over HTTP, an `initialize`
+    /// past it ends the one that client used least recently, as past `max_sessions`, so that one
+    /// client can't hold all of `max_sessions` and leave none for the others. `0` is no limit.
+    pub max_sessions_each: u64 = 0
     /// How long a session lasts with no request, no open stream and no running request.
     pub idle_ms: u64 = 1_800_000
     /// What one session keeps from its client: its capabilities, `clientInfo.name` and
@@ -375,6 +379,12 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
         let now = std.sys.Clock.now()
         std.sync.Shared.with_mutex(state) { mut s =>
             mcpx.close_session(mut s, session)
+            if limits.max_sessions_each > 0 {
+                while mcpx.sessions_of(s, client) >= limits.max_sessions_each {
+                    let .Some(oldest) = mcpx.least_used_of(s, client) else { return false }
+                    mcpx.close_session(mut s, oldest)
+                }
+            }
             if limits.max_sessions > 0 {
                 while s.sessions.len() >= limits.max_sessions {
                     let .Some(oldest) = mcpx.least_used_of(s, client) else { return false }
@@ -1096,6 +1106,9 @@ priv fn mcpx.session_busy(s: State, session: SessionState) -> bool {
 }
 
 /// `least_used` among the sessions opened for `client`: it looks at those and their streams only.
+/// How many sessions `client` holds.
+priv fn mcpx.sessions_of(s: State, client: str) -> u64 { if s.by_client.get_view(client) is .Some(mine) { mine.len() } else { 0 } }
+
 priv fn mcpx.least_used_of(s: State, client: str) -> Option<str> {
     let .Some(mine) = s.by_client.get_view(client) else { return .None }
     let best: Option<(str, bool, u64)> = .None
