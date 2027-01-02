@@ -78,6 +78,9 @@ pub struct mcpx.WebhookCaller {
     /// Who it is, for the limits per client (see `mcpx.client_key`). `""` is its owner: its
     /// principal, or `mcpx.ANONYMOUS_CLIENT`.
     pub client: str = ""
+    /// The HTTP request's `X-Request-ID` (see `mcpx.Ctx.http_request_id`), or `""`. The
+    /// request's log lines carry it as `request_id`.
+    pub http_request_id: str = ""
 }
 
 /// What `/health`-style monitoring may show of a subscription: no callback URL or secret. Its
@@ -225,15 +228,16 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
 
     fn subscribe(params: std.json.Value, caller: mcpx.WebhookCaller) -> str fails { jsonrpc.RpcError } {
         let name = (params.get_view("name") ?? std.json.Value.Null).as_str() ?? ""
-        let url = mcpx.url_shown(((params.get_view("delivery") ?? std.json.Value.Null).get_view("url") ?? std.json.Value.Null).as_str() ?? "")
-        let args = (params.get_view("arguments") ?? std.json.Value.Null).encode()
+        let url = mcpx.callback_shown(((params.get_view("delivery") ?? std.json.Value.Null).get_view("url") ?? std.json.Value.Null).as_str() ?? "")
+        // Argument values can hold secrets (a feed URL's token, say): only their names.
+        let args = mcpx.argument_names(params.get_view("arguments") ?? std.json.Value.Null)
         let cursor_in = mcpx.cursor_json((params.get_view("cursor") ?? std.json.Value.Null).as_str())
         let started = std.sys.Clock.now()
         let result = mcpx.subscribe_hook(config, state, params, caller) catch {
             jsonrpc.RpcError { code, message, data } => {
                 // ChatGPT knows CallbackEndpointError by the code of the draft it implements.
                 let c = if caller.chatgpt && code == mcp.events.ERROR_CALLBACK_ENDPOINT { mcpx.CHATGPT_CALLBACK_ENDPOINT_ERROR } else { code }
-                std.Log.log(.Warn, "mcpx.webhooks", "events/subscribe refused", [.Str("event", name), .Str("url", url), .Str("arguments", args), .Int("code", c.to_i64()), .Str("error", message), .Str("error_data", data.clone() ?? ""), .Bool("chatgpt", caller.chatgpt)])
+                mcpx.log_request(.Warn, "events/subscribe refused", [.Str("event", name), .Str("url", url), .Str("argument_names", args), .Int("code", c.to_i64()), .Str("error", message), .Str("error_data", data.clone() ?? ""), .Bool("chatgpt", caller.chatgpt)], caller.http_request_id)
                 fail jsonrpc.RpcError { code: c, message, data }
             },
         }
@@ -242,7 +246,7 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
         let cursor_out = mcpx.cursor_json((r.get_view("cursor") ?? std.json.Value.Null).as_str())
         let refresh = (r.get_view("refreshBefore") ?? std.json.Value.Null).as_str() ?? ""
         let ms = (std.sys.Clock.now() - started) / 1_000_000
-        std.Log.log(.Info, "mcpx.webhooks", "events/subscribe granted", [.Str("subscription_id", id), .Str("event", name), .Str("url", url), .Str("arguments", args), .Str("cursor_in", cursor_in), .Str("cursor_out", cursor_out), .Str("refresh_before", refresh), .Bool("refreshed", r.get_view("deliveryStatus").is_some()), .Bool("chatgpt", caller.chatgpt), .Uint("duration_ms", ms)])
+        mcpx.log_request(.Info, "events/subscribe granted", [.Str("subscription_id", id), .Str("event", name), .Str("url", url), .Str("argument_names", args), .Str("cursor_in", cursor_in), .Str("cursor_out", cursor_out), .Str("refresh_before", refresh), .Bool("refreshed", r.get_view("deliveryStatus").is_some()), .Bool("chatgpt", caller.chatgpt), .Uint("duration_ms", ms)], caller.http_request_id)
         result
     }
 
@@ -255,7 +259,7 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
         let url = (delivery.get_view("url") ?? std.json.Value.Null).as_str() ?? fail jsonrpc.RpcError.invalid_params("delivery.url is required")
         let id = mcpx.webhook_id(owner, url, name, arguments)
         let removed = std.sync.Shared.with_mutex(state) { mut s => s.hooks.remove(id).is_some() }
-        std.Log.log(.Info, "mcpx.webhooks", "events/unsubscribe", [.Str("subscription_id", id), .Str("event", name), .Str("url", mcpx.url_shown(url)), .Bool("found", removed)])
+        mcpx.log_request(.Info, "events/unsubscribe", [.Str("subscription_id", id), .Str("event", name), .Str("url", mcpx.callback_shown(url)), .Bool("found", removed)], caller.http_request_id)
         if !removed { fail jsonrpc.RpcError { code: mcp.events.ERROR_NOT_FOUND, message: "No such subscription", data: .Some("{\"kind\":\"subscription\"}") } }
     }
 
@@ -318,7 +322,7 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
         if existing is .Some((current, _)) {
             // Anyone can refresh an anonymous subscription: its endpoint must accept a new secret.
             if anonymous && !std.crypto.ct_eq(current, secret) {
-                mcpx.handshake(config, state, id, url, secret)?
+                mcpx.handshake(config, caller.http_request_id, state, id, url, secret)?
             }
             let refreshed = std.sync.Shared.with_mutex(state) { mut s =>
                 let .Some(h) = s.hooks.remove(id) else { return Option<str>.None }
@@ -365,7 +369,7 @@ priv fn mcpx.subscribe_hook(config: mcpx.WebhookConfig, state: std.sync.Shared<s
             (s.verified.get(key) ?? 0) > now
         })
         if !known {
-            mcpx.handshake(config, state, id, url, secret)?
+            mcpx.handshake(config, caller.http_request_id, state, id, url, secret)?
             if !anonymous {
                 let until = if refresh_before > now + config.verification_ttl_ms { refresh_before } else { now + config.verification_ttl_ms }
                 std.sync.Shared.with_mutex(state) { mut s => s.verified.insert(key.clone(), until) }
@@ -556,7 +560,7 @@ priv fn mcpx.delivery_status(h: Hook, active: bool) -> str {
 
 /// Proves the endpoint at `url` wants deliveries: POSTs a `verification` envelope signed with
 /// `secret` and expects its challenge echoed. Fails `CallbackEndpointError` otherwise.
-priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: str) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } fails { jsonrpc.RpcError } {
+priv fn mcpx.handshake(config: mcpx.WebhookConfig, http_request_id: str, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: str) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } fails { jsonrpc.RpcError } {
     let host = match try std.url.parse(url) {
         .Ok(u) => u.host.clone(),
         .Err(_) => "",
@@ -575,7 +579,7 @@ priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sy
     if !allowed { fail mcpx.EventError.ResourceExhausted { limit: "verificationsPerHost", max: config.verifications_per_host }.rpc() }
     let challenge = mcpx.random_token(32)
     let body = "{\"type\":\"verification\",\"challenge\":${std.json.encode(challenge)}}"
-    let outcome = mcpx.post_webhook(config, url, id, [secret.clone()], "msg_verification_${mcpx.random_token(18)}", body, "verification", 1)
+    let outcome = mcpx.post_webhook(config, url, id, [secret.clone()], "msg_verification_${mcpx.random_token(18)}", body, "verification", 1, http_request_id)
     let reason = match outcome {
         .Accepted { body } => {
             let echoed = ((try std.json.Value.parse(body)).ok() ?? std.json.Value.Null).get_view("challenge") ?? std.json.Value.Null
@@ -591,8 +595,9 @@ priv fn mcpx.handshake(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sy
 }
 
 /// POSTs `body` to `url`, signed with `secrets`, without following redirects, and with the
-/// target's address checked at connection time.
-priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<str>, webhook_id: str, body: str, kind: str, attempt: u64) -> PostOutcome needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } {
+/// target's address checked at connection time. `http_request_id` is the request it's made
+/// for (a verification during `events/subscribe`), or `""`.
+priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets: Vec<str>, webhook_id: str, body: str, kind: str, attempt: u64, http_request_id: str = "") -> PostOutcome needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } {
     let started = std.sys.Clock.now()
     let outcome = mcpx.post_webhook_once(config, url, id, secrets, webhook_id, body)
     let ms = (std.sys.Clock.now() - started) / 1_000_000
@@ -602,7 +607,7 @@ priv fn mcpx.post_webhook(config: mcpx.WebhookConfig, url: str, id: str, secrets
         .Failed { reason } => (std.log.Level.Warn, reason.to_str()),
         .Unsigned { detail } => (std.log.Level.Error, "unsigned: ${detail}"),
     }
-    std.Log.log(level, "mcpx.webhooks", "Webhook POST", [.Str("subscription_id", id), .Str("webhook_id", webhook_id), .Str("kind", kind), .Uint("attempt", attempt), .Str("url", mcpx.url_shown(url)), .Str("outcome", result), .Uint("bytes", body.len()), .Uint("duration_ms", ms)])
+    mcpx.log_request(level, "Webhook POST", [.Str("subscription_id", id), .Str("webhook_id", webhook_id), .Str("kind", kind), .Uint("attempt", attempt), .Str("url", mcpx.callback_shown(url)), .Str("outcome", result), .Uint("bytes", body.len()), .Uint("duration_ms", ms)], http_request_id)
     outcome
 }
 
@@ -861,4 +866,52 @@ priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.syn
 pub fn mcpx.url_shown(url: str) -> str {
     let q = (try url.find("?")).ok() ?? return url.clone()
     "${url[0..q]}?…"
+}
+
+/// Callback URL `url` as logs show it: its scheme and host (and port). The path can name the
+/// client's subscription (ChatGPT's `.../webhook/mcp-events/<id>`) and the query a token.
+pub fn mcpx.callback_shown(url: str) -> str {
+    let sep = (try url.find("://")).ok() ?? return ""
+    let rest = url[sep + 3..url.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let authority = rest[0..end].clone()
+    // Credentials aren't logged either.
+    let host = match try authority.rfind("@") {
+        .Ok(at) => authority[at + 1..authority.len()].clone(),
+        .Err(_) => authority,
+    }
+    "${url[0..sep]}://${host}"
+}
+
+/// The names of `arguments` (a JSON object), comma-separated: what logs show of a
+/// subscription's arguments, whose values may be secret.
+pub fn mcpx.argument_names(arguments: std.json.Value) -> str {
+    match arguments {
+        std.json.Value.Object { keys, .. } => {
+            let names: Vec<str> = []
+            for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+            std.text.join(names, ",")
+        },
+        _ => "",
+    }
+}
+
+/// Logs a `mcpx.webhooks` line for a request, with `request_id` when `http_request_id` isn't
+/// empty.
+priv fn mcpx.log_request(level: std.log.Level, msg: str, fields: [std.log.Field], http_request_id: str) needs { std.Log } {
+    if http_request_id.is_empty() {
+        std.Log.log(level, "mcpx.webhooks", msg, fields)
+        return
+    }
+    let all: Vec<std.log.Field> = []
+    for f in fields { all.push(f) }
+    all.push(.Str("request_id", http_request_id))
+    std.Log.log(level, "mcpx.webhooks", msg, all.view_of())
 }

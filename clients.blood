@@ -58,3 +58,21 @@ priv fn mcpx.looks_like_ip(s: str) -> bool {
     }
     true
 }
+
+/// `header` (an HTTP `X-Request-ID` value) when it has the form Heroku's router passes through:
+/// 20 to 200 characters of ASCII letters, digits, `+`, `/`, `=` and `-`, at least one a letter
+/// or digit. Else `""`: an id is never made up.
+pub fn mcpx.request_id_of(header: str) -> str {
+    if header.len() < 20 || header.len() > 200 { return "" }
+    let alnum = false
+    for i in 0..header.len() {
+        let b = header.byte(i)
+        let letter_or_digit = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if letter_or_digit {
+            alnum = true
+        } else if b != '+' && b != '/' && b != '=' && b != '-' {
+            return ""
+        }
+    }
+    if alnum { header.clone() } else { "" }
+}

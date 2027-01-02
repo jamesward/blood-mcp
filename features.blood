@@ -47,6 +47,10 @@ pub struct mcpx.Ctx {
     /// The server's task limits, for `mcpx.start_task` (see `mcpx.Server.max_tasks`).
     pub max_tasks: u64 = 10_000
     pub max_tasks_per_client: u64 = 100
+    /// The HTTP request's `X-Request-ID` when it has Heroku's form (see `mcpx.request_id_of`),
+    /// else `""` (and always on stdio). Log it as `request_id` to join a handler's lines to the
+    /// router's. Not the JSON-RPC `request_id` above.
+    pub http_request_id: str = ""
 }
 
 pub shareable service mcpx.Tools {

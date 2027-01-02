@@ -327,3 +327,114 @@ test "webhooks: anonymous subscriptions are limited per client, not shared by al
         assert mcpx.Webhooks.list().len() == 7
     }
 }
+
+test "webhooks: request ids are Heroku's form or nothing" {
+    assert mcpx.request_id_of("f9ed4675-f1c5-3513-c61a-3b3b4e25b4c0") == "f9ed4675-f1c5-3513-c61a-3b3b4e25b4c0"
+    assert mcpx.request_id_of("abcdEFGH0123+/=-abcd") == "abcdEFGH0123+/=-abcd"
+    for bad in ["", "short-id", "--------------------", "f9ed4675 f1c53513c61a3b3b", "f9ed4675\"f1c53513c61a3b3b", "f9ed4675f1c53513c61a3b3b4e25b4c0é", "a".repeat(201)] {
+        assert mcpx.request_id_of(bad) == ""
+    }
+    assert mcpx.request_id_of("a".repeat(200)).len() == 200
+}
+
+test "webhooks: logs show a callback's scheme and host, and the arguments' names" {
+    assert mcpx.callback_shown("https://chatgpt.com/backend-api/webhook/mcp-events/wh_123?token=s") == "https://chatgpt.com"
+    assert mcpx.callback_shown("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
+    assert mcpx.callback_shown("https://u:p@hooks.example.com:444?x#y") == "https://hooks.example.com:444"
+    assert mcpx.callback_shown("not a url") == ""
+    assert mcpx.argument_names(std.json.Value.parse("{\"feedUrl\":\"https://f/?token=s\",\"keywords\":[\"x\"]}")?) == "feedUrl,keywords"
+    assert mcpx.argument_names(std.json.Value.Null) == ""
+}
+
+/// Writes each `mcpx.webhooks` line to standard output as `message` then ` key=value` fields.
+priv layer KeptLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if target != "mcpx.webhooks" { return }
+        let line = msg.clone()
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" ${k}=${v}"),
+                .Int(k, v) => line.push(" ${k}=${v}"),
+                .Uint(k, v) => line.push(" ${k}=${v}"),
+                .Float(k, v) => line.push(" ${k}=${v}"),
+                .Bool(k, v) => line.push(" ${k}=${v}"),
+            }
+        }
+        line.push("\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) ?? ()
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// `events_tests`' `ev_modern`, for the HTTP request `http_request_id`.
+priv fn ev_modern_as(method: str, params: str, http_request_id: str) -> mcpx.ModernReply needs { mcpx.Features } fails { jsonrpc.RpcError } {
+    let msg = mcpx.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":{${params}${EV_META}}}")?
+    msg.http_request_id = http_request_id.clone()
+    let meta = mcpx.request_meta(msg)?
+    mcpx.handle_modern(mcpx.conformance.server(), 0, msg, meta)
+}
+
+/// An `events/subscribe` of `clock.tick` to a ChatGPT-like callback on `port` whose path and
+/// query are secret.
+priv fn secret_hook(port: u16) -> str {
+    let url = "http://127.0.0.1:${port}/webhook/mcp-events/wh_secret?token=s3cret"
+    "\"name\":\"clock.tick\",\"arguments\":{\"every_ms\":60000},\"delivery\":{\"mode\":\"webhook\",\"url\":${std.json.encode(url)},\"secret\":\"${HOOK_SECRET}\"},"
+}
+
+priv fn kept_with(lines: Vec<str>, start: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        if line.starts_with(start) { out.push(line.clone()) }
+    }
+    out
+}
+
+test "webhooks: the lines of an events request carry its request_id, and no query, path or argument values" {
+    let lines = provide { std.sys.Host } { provide { tls.Unaudited, crypto.Unaudited, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, KeptLog, mcpx.Webhooks.Memory(hook_config()) } {
+        let (hooks, hook_port) = hook_listener()?
+        defer std.sys.Net.close_quiet(move hooks)
+        let (gone, gone_port) = hook_listener()?
+        std.sys.Net.close_quiet(move gone)
+        let (_, granted) = scope {
+            let receiver = fork { receive_hooks(hooks, HOOK_SECRET, true, 0, 1, 1_000) }
+            let r = try ev_modern_as("events/subscribe", secret_hook(hook_port), HEROKU_ID)
+            (std.tasks.Task.join_ok(move receiver), r)
+        }
+        assert granted?.body.contains("\"id\":\"sub_")
+        // Its endpoint isn't there: refused.
+        let _ = ev_modern_as("events/subscribe", secret_hook(gone_port), HEROKU_ID)?
+        let _ = ev_modern_as("events/unsubscribe", secret_hook(hook_port), HEROKU_ID)?
+        let _ = ev_modern_as("events/unsubscribe", secret_hook(hook_port), "")?
+        let out: Vec<str> = []
+        for line in (std.sys.Stdio.CaptureControl.stdout_text() ?? "").lines() { out.push(line.clone()) }
+        out
+    } }
+    let ok = kept_with(lines, "events/subscribe granted")
+    assert ok.len() == 1
+    assert ok[0].contains(" request_id=${HEROKU_ID}")
+    assert ok[0].contains(" url=http://127.0.0.1:")
+    assert ok[0].contains(" argument_names=every_ms ")
+    let refused = kept_with(lines, "events/subscribe refused")
+    assert refused.len() == 1
+    assert refused[0].contains(" request_id=${HEROKU_ID}")
+    let posts = kept_with(lines, "Webhook POST")
+    assert posts.len() == 2
+    for p in posts {
+        assert p.contains(" kind=verification ")
+        assert p.contains(" request_id=${HEROKU_ID}")
+    }
+    let unsubscribed = kept_with(lines, "events/unsubscribe")
+    assert unsubscribed.len() == 2
+    assert unsubscribed[0].contains(" request_id=${HEROKU_ID}")
+    assert !unsubscribed[1].contains("request_id")
+    for line in lines {
+        assert !line.contains("s3cret")
+        assert !line.contains("?")
+        assert !line.contains("wh_secret")
+        assert !line.contains("/webhook")
+    }
+}

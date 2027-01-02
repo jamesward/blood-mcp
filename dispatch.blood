@@ -68,7 +68,7 @@ pub fn mcpx.handle_from(server: mcpx.Server, session: str, stream: u64, msg: mcp
         },
         .Request => {
             let who = if client.is_empty() { mcpx.client_key(mcpx.Sessions.principal(session, stream), "", session) } else { client.clone() }
-            let ctx = mcpx.Ctx { session: session.clone(), stream, request_id: msg.id.clone(), progress_token: mcpx.progress_token(msg.params), client: who, endpoint: server.endpoint.clone() }
+            let ctx = mcpx.Ctx { session: session.clone(), stream, request_id: msg.id.clone(), progress_token: mcpx.progress_token(msg.params), client: who, endpoint: server.endpoint.clone(), http_request_id: msg.http_request_id.clone() }
             let result = try mcpx.answer(server, ctx, msg.method, msg.params)
             // The client doesn't want the response to a request it cancelled.
             if mcpx.Sessions.is_cancelled(session, msg.id) {
@@ -233,7 +233,7 @@ priv fn mcpx.session_chatgpt(server: mcpx.Server, ctx: mcpx.Ctx) -> bool needs {
 /// The webhook caller of a 2025 session's request.
 priv fn mcpx.session_caller(server: mcpx.Server, ctx: mcpx.Ctx) -> mcpx.WebhookCaller needs { mcpx.Sessions } {
     let c = mcpx.session_events_client(ctx.session)
-    mcpx.WebhookCaller { principal: mcpx.Sessions.principal(ctx.session, ctx.stream), chatgpt: mcpx.chatgpt_dialect(server, c), event_ids: mcpx.webhook_event_ids(server, c), client: ctx.client.clone() }
+    mcpx.WebhookCaller { principal: mcpx.Sessions.principal(ctx.session, ctx.stream), chatgpt: mcpx.chatgpt_dialect(server, c), event_ids: mcpx.webhook_event_ids(server, c), client: ctx.client.clone(), http_request_id: ctx.http_request_id.clone() }
 }
 
 priv fn mcpx.initialize(server: mcpx.Server, ctx: mcpx.Ctx, params: std.json.Value) -> str needs { mcpx.Features } fails { jsonrpc.RpcError } {

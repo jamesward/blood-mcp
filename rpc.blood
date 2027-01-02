@@ -22,6 +22,9 @@ pub struct mcpx.Incoming {
     pub params: std.json.Value
     /// The message as received.
     pub text: str
+    /// The HTTP request's `X-Request-ID` (see `mcpx.request_id_of`), or `""`. The HTTP
+    /// transport sets it; handlers see it as `mcpx.Ctx.http_request_id`.
+    pub http_request_id: str = ""
 }
 
 /// Parses one JSON-RPC message. Fails `jsonrpc.ERR_PARSE_ERROR` for text that isn't JSON and

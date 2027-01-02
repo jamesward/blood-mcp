@@ -809,3 +809,41 @@ test "http: a stream not resumed within resume_ms is dropped, and its Last-Event
         assert late.status == 404
     }
 }
+
+/// One tool, `whoami`, that answers the request's `mcpx.Ctx.http_request_id`.
+priv layer RequestIdTools: mcpx.Tools {
+    fn list() -> Vec<mcpx.Tool> { [mcpx.Tool { name: "whoami", input_schema: "{\"type\":\"object\"}" }] }
+    fn call(ctx: mcpx.Ctx, _name: str, _args: std.json.Value) -> mcpx.CallToolResult fails { mcpx.ToolError, jsonrpc.RpcError } {
+        mcpx.CallToolResult.text("id=[${ctx.http_request_id}]")
+    }
+}
+
+/// A 2026-07-28 `tools/call` of `whoami`, with `headers` (whole lines) added.
+priv fn whoami_modern(headers: str) -> str {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\",\"arguments\":{},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: whoami\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv const HEROKU_ID: str = "f9ed4675f1c53513c61a3b3b4e25b4c0"
+
+test "http: a tool handler sees the request's X-Request-ID, on 2025-11-25 and 2026-07-28" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, RequestIdTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\",\"arguments\":{}}}"
+        let (legacy, legacy_none, modern, modern_none, malformed) = with_server { port =>
+            let s = session_of(post(port, ACCEPT_BOTH, INIT))
+            let legacy = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${s}\r\nX-Request-ID: ${HEROKU_ID}\r\n", call)
+            let legacy_none = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${s}\r\n", call)
+            let modern = exchange(port, whoami_modern("X-Request-ID: ${HEROKU_ID}\r\n"))
+            let modern_none = exchange(port, whoami_modern(""))
+            // Not Heroku's form: a space, and too short.
+            let malformed = exchange(port, whoami_modern("X-Request-ID: not an id at all, no\r\n"))
+            (legacy, legacy_none, modern, modern_none, malformed)
+        }?
+        assert legacy.body.contains("id=[${HEROKU_ID}]")
+        assert legacy_none.body.contains("id=[]")
+        assert modern.status == 200
+        assert modern.body.contains("id=[${HEROKU_ID}]")
+        assert modern_none.body.contains("id=[]")
+        assert malformed.body.contains("id=[]")
+    }
+}

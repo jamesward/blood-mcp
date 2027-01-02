@@ -60,6 +60,10 @@ pub struct mcpx.EventRequest {
     /// Who subscribed (see `mcpx.client_key`): the principal, the IP address, or
     /// `mcpx.ANONYMOUS_CLIENT`. For limits per client.
     pub client: str = "anonymous"
+    /// The `X-Request-ID` of the HTTP request this read answers (see `mcpx.Ctx.http_request_id`):
+    /// `events/poll`, the first read of `events/stream` and `events/subscribe`, and each later
+    /// read of an `events/stream` push stream. `""` for webhook checks, which run on their own.
+    pub http_request_id: str = ""
 }
 
 /// An event a check function found.
@@ -326,8 +330,9 @@ pub fn mcpx.events_poll(params: std.json.Value, principal: str) -> str needs { m
     mcpx.events_poll_as(params, principal, mcpx.client_key(principal, "", ""))?
 }
 
-/// `events_poll` for `client` (see `mcpx.client_key`).
-pub fn mcpx.events_poll_as(params: std.json.Value, principal: str, client: str) -> str needs { mcpx.Events, std.sys.Clock, std.sys.Random } fails { jsonrpc.RpcError } {
+/// `events_poll` for `client` (see `mcpx.client_key`), answering the HTTP request
+/// `http_request_id` (see `mcpx.EventRequest.http_request_id`).
+pub fn mcpx.events_poll_as(params: std.json.Value, principal: str, client: str, http_request_id: str = "") -> str needs { mcpx.Events, std.sys.Clock, std.sys.Random } fails { jsonrpc.RpcError } {
     let sub = mcpx.subscription_of(params)?
     let max_events = match mcpx.optional_u64(params, "maxEvents")? {
         .Some(n) => {
@@ -338,7 +343,7 @@ pub fn mcpx.events_poll_as(params: std.json.Value, principal: str, client: str) 
     }
     let read = try {
         let t = mcpx.event_for(sub.name, .Poll)?
-        let r = mcpx.read_events(mcpx.EventRequest { name: sub.name.clone(), arguments: sub.arguments.clone(), cursor: sub.cursor.clone(), max_age_ms: sub.max_age_ms, max_events, principal: principal.clone(), client: client.clone() })?
+        let r = mcpx.read_events(mcpx.EventRequest { name: sub.name.clone(), arguments: sub.arguments.clone(), cursor: sub.cursor.clone(), max_age_ms: sub.max_age_ms, max_events, principal: principal.clone(), client: client.clone(), http_request_id: http_request_id.clone() })?
         (t, r)
     }
     let (t, r) = match read {
@@ -400,6 +405,8 @@ pub struct mcpx.PushStart {
     pub heartbeat_ms: u64
     /// Who subscribed (see `mcpx.client_key`).
     pub client: str = "anonymous"
+    /// The `X-Request-ID` of the `events/stream` request, or `""`.
+    pub http_request_id: str = ""
 }
 
 /// Opens a push subscription for `params`: checks it and reads from its cursor. Fails with the
@@ -408,16 +415,17 @@ pub fn mcpx.open_push(params: std.json.Value, principal: str, heartbeat_ms: u64)
     mcpx.open_push_as(params, principal, mcpx.client_key(principal, "", ""), heartbeat_ms)?
 }
 
-/// `open_push` for `client` (see `mcpx.client_key`), which its checks see.
-pub fn mcpx.open_push_as(params: std.json.Value, principal: str, client: str, heartbeat_ms: u64) -> mcpx.PushStart needs { mcpx.Events, std.sys.Clock, std.sys.Random } fails { jsonrpc.RpcError } {
+/// `open_push` for `client` (see `mcpx.client_key`), which its checks see, answering the HTTP
+/// request `http_request_id` (see `mcpx.EventRequest.http_request_id`).
+pub fn mcpx.open_push_as(params: std.json.Value, principal: str, client: str, heartbeat_ms: u64, http_request_id: str = "") -> mcpx.PushStart needs { mcpx.Events, std.sys.Clock, std.sys.Random } fails { jsonrpc.RpcError } {
     let sub = mcpx.subscription_of(params)?
     let opened = try {
         let t = mcpx.event_for(sub.name, .Push)?
-        let r = mcpx.read_events(mcpx.EventRequest { name: sub.name.clone(), arguments: sub.arguments.clone(), cursor: sub.cursor.clone(), max_age_ms: sub.max_age_ms, principal: principal.clone(), client: client.clone() })?
+        let r = mcpx.read_events(mcpx.EventRequest { name: sub.name.clone(), arguments: sub.arguments.clone(), cursor: sub.cursor.clone(), max_age_ms: sub.max_age_ms, principal: principal.clone(), client: client.clone(), http_request_id: http_request_id.clone() })?
         (t, r)
     }
     match opened {
-        .Ok((t, first)) => mcpx.PushStart { event: t, sub, first, heartbeat_ms: mcpx.granted_heartbeat(params, heartbeat_ms), client: client.clone() },
+        .Ok((t, first)) => mcpx.PushStart { event: t, sub, first, heartbeat_ms: mcpx.granted_heartbeat(params, heartbeat_ms), client: client.clone(), http_request_id: http_request_id.clone() },
         .Err(e) => fail e.rpc(),
     }
 }
@@ -429,6 +437,8 @@ pub struct mcpx.PushState {
     pub principal: str
     /// Who subscribed (see `mcpx.client_key`).
     pub client: str = "anonymous"
+    /// The `X-Request-ID` of the `events/stream` request, or `""`.
+    pub http_request_id: str = ""
     /// The request id its notifications are tagged with.
     pub id: str
     pub check_ms: u64
@@ -461,6 +471,7 @@ pub fn mcpx.push_begin(start: mcpx.PushStart, id: str, principal: str) -> (mcpx.
         arguments: start.sub.arguments.clone(),
         principal: principal.clone(),
         client: start.client.clone(),
+        http_request_id: start.http_request_id.clone(),
         id: id.clone(),
         check_ms: start.event.check_ms,
         heartbeat_ms: start.heartbeat_ms,
@@ -482,7 +493,7 @@ pub fn mcpx.push_due(state: mcpx.PushState) -> u64 {
 pub fn mcpx.push_step(mut state: mcpx.PushState, now: u64) -> mcpx.PushStep needs { mcpx.Events, std.sys.Clock, std.sys.Random } {
     let texts: Vec<str> = []
     if now >= state.next_check {
-        let req = mcpx.EventRequest { name: state.name.clone(), arguments: state.arguments.clone(), cursor: state.position.clone(), principal: state.principal.clone(), client: state.client.clone() }
+        let req = mcpx.EventRequest { name: state.name.clone(), arguments: state.arguments.clone(), cursor: state.position.clone(), principal: state.principal.clone(), client: state.client.clone(), http_request_id: state.http_request_id.clone() }
         let got = try mcpx.read_events(req)
         match got {
             .Ok(r) => {

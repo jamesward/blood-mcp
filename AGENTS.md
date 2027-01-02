@@ -86,7 +86,8 @@ Reviewed adversarially in 2027-01 (`adversarial_tests.blood` and `adversarial_{c
 - `WebhookConfig.pre_verified` entries match at a URL boundary (`/`, `?`, `#` or the end), never as a bare string prefix.
 - A skill file URI from a server has no `.` or `..` segment (also a trailing one) and no backslash.
 - Webhook callbacks never follow redirects, and pkg/http's address filter (private, loopback, link-local, metadata) stays on; `allow_private` and `allow_http` default to false.
-- Secrets and MACs compare with `std.crypto.ct_eq`; a webhook secret is never logged.
+- Secrets and MACs compare with `std.crypto.ct_eq`; a webhook secret is never logged. Log lines show a callback URL as scheme and host (`mcpx.callback_shown`) and a subscription's argument names, never their values.
+- `X-Request-ID` reaches handlers (`mcpx.Ctx.http_request_id`, `mcpx.EventRequest.http_request_id`) and log lines (`request_id`) only through `mcpx.request_id_of`, which passes Heroku's form and nothing else.
 - Tasks that expire without being polled are swept when a new task is stored. Tasks are capped (`Server.max_tasks`, `max_tasks_per_client`) and bound to their principal.
 - A client secret goes only to an issuer in `OAuthConfig.authorization_servers` (`"*"` is for tests and the conformance client). OAuth URLs are https or loopback http. OAuth requests reach private addresses only when the MCP server is local or the issuer is listed by name. Peer bodies quoted in `ClientError` are cut at 512 bytes.
 - `ClientConfig.timeout_ms` bounds every request exchange; the SSE `retry` the client honors and `nextPollMs` are capped.

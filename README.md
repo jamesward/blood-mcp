@@ -351,6 +351,13 @@ then `needs { mcpx.Sessions }` (and `std.sys.Clock` for the ones that wait).
 | `mcpx.resource_updated(uri)` | `notifications/resources/updated` to subscribed 2025-11-25 sessions and 2026-07-28 listen streams |
 | `mcpx.cancelled(ctx)` | Nothing: answers whether the client cancelled the request (see [Cancellation](#cancellation)) |
 
+`ctx.http_request_id` is the HTTP request's `X-Request-ID` when it has the form Heroku's router
+passes on (20 to 200 ASCII letters, digits and `+/=-`, see `mcpx.request_id_of`), else `""`
+(always on stdio). Log it as `request_id` to join a handler's lines to the router's; it stays
+on the `Ctx` of a call that runs as a task. Events checks get it as
+`mcpx.EventRequest.http_request_id` for `events/poll`, `events/stream` and the first read of
+`events/subscribe` (not for later webhook checks).
+
 On 2025-11-25, `sample_text` and `elicit` fail with `ToolError` when the client didn't declare
 the capability. On 2026-07-28 they become multi-round input; see [2026-07-28](#2026-07-28).
 
@@ -663,9 +670,12 @@ let config = mcpx.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
   secrets, for a health page. Their arguments are there to group by; whether to show them is
   the program's call.
 - **Logging.** `mcpx.Webhooks.Memory` logs to `std.Log` (target `mcpx.webhooks`): each
-  `events/subscribe` and `events/unsubscribe` with its arguments and outcome, each POST with its
-  `webhook-id`, kind, attempt, outcome and duration, and each retry given up, suspension,
-  expiry and termination. Callback URLs are logged without their query, and secrets never.
+  `events/subscribe` and `events/unsubscribe` with its outcome and the names of its arguments
+  (`argument_names`; values can hold secrets), each POST with its `webhook-id`, kind, attempt,
+  outcome and duration, and each retry given up, suspension, expiry and termination. Lines
+  written while answering a request carry its `X-Request-ID` as `request_id` when it has one.
+  Callback URLs are logged as their scheme and host only (`mcpx.callback_shown`), and secrets
+  never.
   Provide a `std.Log` layer for it (`std.Log.Null` drops them).
 
 ### Known clients

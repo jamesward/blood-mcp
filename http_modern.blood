@@ -243,7 +243,7 @@ priv fn mcpx.stream_events(server: mcpx.Server, config: mcpx.HttpConfig, conn: u
         return respond_with(404, "application/json", mcpx.error_response(msg.id, jsonrpc.RpcError.method_not_found_name("events/stream")), "")
     }
     if !count_stream(table, conn, client, config.max_streams_per_client) { return mcpx.respond_streams_exhausted(config, msg) }
-    let opened = try mcpx.open_push_as(msg.params, principal, client, server.event_heartbeat_ms)
+    let opened = try mcpx.open_push_as(msg.params, principal, client, server.event_heartbeat_ms, msg.http_request_id)
     let start = match opened {
         .Ok(s) => s,
         .Err(e) => {

@@ -1018,6 +1018,7 @@ priv fn mcpx.respond_post(base: mcpx.Server, w: Wiring, jobs: std.sync.Sink<Job>
     let msg = mcpx.parse(req.body) catch {
         e => return mcpx.respond_rpc_error(400, e, ""),
     }
+    msg.http_request_id = mcpx.request_id_of(mcpx.header_of(req, "x-request-id") ?? "")
     let found = try mcpx.Servers.server(base, mcpx.ServerRequest { path: req.path.clone(), query: req.query.clone(), headers: req.headers.clone() })
     let server = match found {
         .Ok(s) => s,

@@ -166,17 +166,18 @@ priv fn mcpx.modern_result(server: mcpx.Server, stream: u64, msg: mcpx.Incoming,
         endpoint: server.endpoint.clone(),
         max_tasks: server.max_tasks,
         max_tasks_per_client: server.max_tasks_per_client,
+        http_request_id: msg.http_request_id.clone(),
     }
     let result = if method == "server/discover" {
         mcpx.discover_result(server, mcpx.modern_events_client(meta))
     } else if method == "events/list" {
         events_list(mcpx.Webhooks.enabled(), mcpx.chatgpt_dialect(server, mcpx.modern_events_client(meta)))
     } else if method == "events/poll" {
-        mcpx.events_poll_as(msg.params, principal, client)?
+        mcpx.events_poll_as(msg.params, principal, client, msg.http_request_id)?
     } else if method == "events/subscribe" {
-        mcpx.Webhooks.subscribe(msg.params, mcpx.modern_caller(server, stream, meta, client))?
+        mcpx.Webhooks.subscribe(msg.params, mcpx.modern_caller(server, stream, meta, client, msg.http_request_id))?
     } else if method == "events/unsubscribe" {
-        mcpx.Webhooks.unsubscribe(msg.params, mcpx.modern_caller(server, stream, meta, client))?
+        mcpx.Webhooks.unsubscribe(msg.params, mcpx.modern_caller(server, stream, meta, client, msg.http_request_id))?
         "{}"
     } else if method.starts_with("tasks/") {
         mcpx.task_method(ctx, method, msg.params)?
@@ -221,9 +222,9 @@ pub fn mcpx.modern_events_client(meta: mcpx.RequestMeta) -> mcpx.EventsClient {
 }
 
 /// The webhook caller of a 2026-07-28 request.
-priv fn mcpx.modern_caller(server: mcpx.Server, stream: u64, meta: mcpx.RequestMeta, client: str) -> mcpx.WebhookCaller needs { mcpx.Sessions } {
+priv fn mcpx.modern_caller(server: mcpx.Server, stream: u64, meta: mcpx.RequestMeta, client: str, http_request_id: str) -> mcpx.WebhookCaller needs { mcpx.Sessions } {
     let c = mcpx.modern_events_client(meta)
-    mcpx.WebhookCaller { principal: if stream > 0 { mcpx.Sessions.principal("", stream) } else { "" }, chatgpt: mcpx.chatgpt_dialect(server, c), event_ids: mcpx.webhook_event_ids(server, c), client: client.clone() }
+    mcpx.WebhookCaller { principal: if stream > 0 { mcpx.Sessions.principal("", stream) } else { "" }, chatgpt: mcpx.chatgpt_dialect(server, c), event_ids: mcpx.webhook_event_ids(server, c), client: client.clone(), http_request_id: http_request_id.clone() }
 }
 
 /// `object` (JSON object text) with `members` (JSON members text) added to its `_meta`, which
