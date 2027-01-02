@@ -124,9 +124,14 @@ priv fn mcpx.conformance_client.oauth_for(scenario: str, context: std.json.Value
     if !scenario.starts_with("auth/") { return .None }
     let id = (context.get_view("client_id") ?? std.json.Value.Null).as_str() ?? ""
     let secret = (context.get_view("client_secret") ?? std.json.Value.Null).as_str() ?? ""
+    // The kit's client-credentials scenarios don't name their issuer in the context (only
+    // `auth/pre-registration` does), so trust any issuer there: the kit's servers are local.
+    let issuer = (context.get_view("issuer") ?? std.json.Value.Null).as_str() ?? ""
+    let trusted: Vec<str> = if issuer.is_empty() { ["*"] } else { [issuer] }
     .Some(mcpx.OAuthConfig {
         client_id: id,
         client_secret: secret,
+        authorization_servers: trusted,
         client_metadata_url: CIMD_URL,
         client_name: "blood-mcp-conformance-client",
         client_credentials: scenario.starts_with("auth/client-credentials"),

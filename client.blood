@@ -51,7 +51,12 @@ pub struct mcpx.ClientConfig {
     pub capabilities: str = "{}"
     /// Headers sent on every request (such as `Authorization`).
     pub headers: Vec<(str, str)> = []
-    /// How long one exchange may take.
+    /// How long one exchange may take in all, from connecting to the end of the response: a
+    /// request, discovery, resuming a 2025-11-25 stream, or an OAuth exchange. A server that
+    /// keeps a response going longer (even with comments or other messages) fails the call
+    /// with `Transport`. The session's standalone stream and `events/stream` are long-lived and
+    /// have no such bound: the first ends with the call it listens for, the second when its
+    /// consumer stops or it misses three heartbeats.
     pub timeout_ms: u64 = 60_000
     /// How many rounds of input a 2026-07-28 request may need before the client gives up.
     pub max_rounds: u64 = 8
@@ -494,7 +499,7 @@ pub fn mcpx.Client.notify(c: mcpx.Client, method: str, params: str) needs { mcpx
     let body = mcpx.notification(method, p)
     let req = mcpx.post_request(c, body, method, "", std.json.Value.Null)?
     let (status, _, text) = mcpx.exchange_once(c, req)?
-    if status >= 400 { fail mcpx.ClientError.Protocol { detail: "${method} got HTTP ${status}: ${text}" } }
+    if status >= 400 { fail mcpx.ClientError.Protocol { detail: "${method} got HTTP ${status}: ${mcpx.clip(text)}" } }
 }
 
 /// The `_meta` a 2026-07-28 request carries.
@@ -505,7 +510,7 @@ priv fn mcpx.request_meta_json(c: mcpx.Client) -> str {
 /// A request to the endpoint with the config's and the session's headers.
 priv fn mcpx.base_request(c: mcpx.Client, method: http.Method) -> http.ClientRequest {
     let t = c.config.timeout_ms
-    let req = http.ClientRequest.new(method, c.config.url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: t, total_ms: 0, idle_ms: t })
+    let req = http.ClientRequest.new(method, c.config.url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: t, total_ms: t, idle_ms: t })
     // Every exchange uses its own connection.
     let all: Vec<(str, str)> = [("Connection", "close")]
     for h in c.config.headers { all.push(h.clone()) }
@@ -649,14 +654,24 @@ priv fn mcpx.client_message(id: u64, method: str, params: str) -> str fails { mc
 priv fn mcpx.reply_result(status: u16, text: str) -> std.json.Value fails { mcpx.ClientError } {
     if text.is_empty() { fail mcpx.ClientError.Protocol { detail: "HTTP ${status} without a response" } }
     let response = jsonrpc.parse_response(text) catch {
-        e => fail mcpx.ClientError.Protocol { detail: "HTTP ${status}, not a JSON-RPC response (${std.text.show(e)}): ${text}" }
+        e => fail mcpx.ClientError.Protocol { detail: "HTTP ${status}, not a JSON-RPC response (${std.text.show(e)}): ${mcpx.clip(text)}" }
     }
     match response.outcome {
         .Error { error } => fail mcpx.ClientError.Rpc { error },
         .Result { raw } => std.json.Value.parse(raw) catch {
-            std.json.Bad { .. } => fail mcpx.ClientError.Protocol { detail: "HTTP ${status}: ${text}" },
+            std.json.Bad { .. } => fail mcpx.ClientError.Protocol { detail: "HTTP ${status}: ${mcpx.clip(text)}" },
         },
     }
+}
+
+/// How much of a peer's text an error detail quotes.
+const MAX_QUOTED: u64 = 512
+
+/// `text`, cut to `MAX_QUOTED` bytes at a character boundary (marked with `...`), for quoting
+/// a peer's body or value in an error.
+priv fn mcpx.clip(text: str) -> str {
+    if text.len() <= MAX_QUOTED { return text.clone() }
+    "${text[0..std.text.floor_char_boundary(text, MAX_QUOTED)]}..."
 }
 
 priv fn mcpx.is_response_to(data: str, id: u64) -> bool {
@@ -686,6 +701,12 @@ priv fn mcpx.exchange_legacy(c: mcpx.Client, req: http.ClientRequest, id: u64) -
     }
 }
 
+/// The longest SSE `retry` the client waits before resuming a stream, whatever the server asks.
+const MAX_RETRY_MS: u64 = 30_000
+
+/// The wait before resuming a stream whose server asked for `asked` ms: at most `MAX_RETRY_MS`.
+priv fn mcpx.honored_retry(asked: u64) -> u64 { if asked > MAX_RETRY_MS { MAX_RETRY_MS } else { asked } }
+
 /// Reads one 2025-11-25 response: status, session header, the response to `id` (or `""`), the
 /// last event id seen, and the `retry` the server asked for.
 priv fn mcpx.read_legacy(c: mcpx.Client, req: http.ClientRequest, id: u64) -> (u16, str, str, str, u64) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
@@ -705,7 +726,7 @@ priv fn mcpx.read_legacy(c: mcpx.Client, req: http.ClientRequest, id: u64) -> (u
             let retry: u64 = 1000
             while s.next_sse(mut parser)? is .Some(event) {
                 if !event.id.is_empty() { last = event.id.clone() }
-                if event.retry is .Some(r) { retry = r }
+                if event.retry is .Some(r) { retry = mcpx.honored_retry(r) }
                 if event.data.is_empty() { continue }
                 if mcpx.is_response_to(event.data, id) {
                     found = event.data.clone()

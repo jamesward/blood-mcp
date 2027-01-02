@@ -19,22 +19,26 @@ test "oauth: a callback with a malformed escape is refused as a whole" {
     assert (try mcp.oauth.validate_callback("http://localhost:3000/callback?code=a%2Bb&state=s1&iss=https%3A%2F%2Fas.example#code=other", "s1", "https://as.example", true)) is .Ok(.Authorized { code: "a+b", .. })
 }
 
-test "oauth: metadata may name the server's origin or a parent path, which mcp.oauth's exact match refuses" {
+test "oauth: the root metadata may name the server's origin, which mcp.oauth's exact match refuses" {
     let url = "https://mcp.example.com/mcp"
+    let root = "https://mcp.example.com/.well-known/oauth-protected-resource"
     let prm = "{\"resource\":\"https://mcp.example.com\",\"authorization_servers\":[\"https://auth.example.com\"]}"
     // Cloudflare's workers-oauth-provider protects routes under its resource and names the root
     // metadata in WWW-Authenticate: mcp.oauth wants the MCP URL itself for that metadata.
-    assert mcpx.resource_matches("https://mcp.example.com", url)
+    assert mcpx.resource_matches("https://mcp.example.com", url, root)
+    assert mcpx.resource_matches("https://mcp.example.com/", url, "${root}/")
     assert (try mcp.oauth.parse_protected_resource_metadata(prm, url)).is_err()
     // Since 0.0.28 its well-known root candidate expects the origin, as mcpx does.
     let candidates = mcp.oauth.protected_resource_metadata_candidates(url)?
     assert candidates.len() == 2
     assert (try mcp.oauth.parse_protected_resource_metadata(prm, candidates[1].expected_resource)).is_ok()
-    // A parent path is the resource too; mcp.oauth matches only the path-inserted URL's path.
-    assert mcpx.resource_matches("https://mcp.example.com/tenant", "https://mcp.example.com/tenant/mcp")
-    assert mcpx.resource_matches("https://mcp.example.com/mcp/", url)
+    // A parent path is the resource too when its own well-known URL serves the metadata.
+    assert mcpx.resource_matches("https://mcp.example.com/tenant", "https://mcp.example.com/tenant/mcp", "https://mcp.example.com/.well-known/oauth-protected-resource/tenant")
+    // The server's own URL is its resource wherever the metadata is.
+    assert mcpx.resource_matches("https://mcp.example.com/mcp/", url, "https://mcp.example.com/.well-known/oauth-protected-resource/mcp")
+    assert mcpx.resource_matches(url, url, "https://mcp.example.com/anywhere.json")
     // Another origin, or a path that isn't the server's or a parent of it, is refused.
-    assert !mcpx.resource_matches("https://evil.example.com/mcp", url)
-    assert !mcpx.resource_matches("https://mcp.example.com/other", url)
-    assert !mcpx.resource_matches("https://mcp.example.com/mc", url)
+    assert !mcpx.resource_matches("https://evil.example.com/mcp", url, "https://evil.example.com/.well-known/oauth-protected-resource/mcp")
+    assert !mcpx.resource_matches("https://mcp.example.com/other", url, "https://mcp.example.com/.well-known/oauth-protected-resource/other")
+    assert !mcpx.resource_matches("https://mcp.example.com/mc", url, "https://mcp.example.com/.well-known/oauth-protected-resource/mc")
 }

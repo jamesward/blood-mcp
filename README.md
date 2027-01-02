@@ -687,7 +687,9 @@ c.follow_events("clock.tick", std.json.Value.Null, mcpx.FollowOptions {}, { sig 
 push first, until the callback answers `false`. It reconnects a dropped push stream from its
 last cursor after a random jitter, treats a stream with no message for three heartbeats as
 dropped, drops repeated event ids, and fails with the server's error when the subscription is
-terminated. `FollowOptions.delivery` forces a mode and `cursor` resumes. The protocol's own
+terminated. `FollowOptions.delivery` forces a mode and `cursor` resumes. Polls wait the
+server's `nextPollMs`, at least `poll_floor_ms` (default 1 000) and at most `poll_ceiling_ms`
+(default 60 000). The protocol's own
 requests are `list_events`, `poll_events`, `stream_events`, `subscribe_webhook` and
 `unsubscribe_webhook`. A webhook receiver checks each delivery with
 `mcp.events.verify_webhook(secret, mcp.events.WebhookHeaders { id, timestamp, signature }, body, now_s)`
@@ -744,9 +746,21 @@ mcpx.serve_http_auth(server, mcpx.HttpConfig {}, auth, listener)
 Set `ClientConfig.oauth` and the client authorizes when a server answers `401`:
 
 - It reads the server's Protected Resource Metadata (from the challenge's
-  `resource_metadata`, else its well-known URLs), checks its `resource` names the server, and
+  `resource_metadata`, else its well-known URLs) and checks its `resource` names the server:
+  the server's URL itself, or its origin or a parent path only when the metadata was served at
+  that resource's own well-known URL (as Cloudflare's workers-oauth-provider does). It then
   reads the authorization server's metadata, whose `issuer` must match exactly. A server
   without metadata is treated as a 2025-03-26 one.
+- `authorization_servers` lists the issuers the client trusts. When it isn't empty, the
+  authorization server the MCP server names must be one of them, at the first discovery and
+  when the server moves. A `client_secret` (pre-registered, or for `client_credentials`) is
+  sent only to a listed issuer, so it must name the issuer; otherwise the client fails
+  `ClientError.Auth` before sending anything. `"*"` trusts any issuer, for tests only.
+- Every OAuth URL (the metadata, the issuer, and the authorization, token and registration
+  endpoints) must be `https`, or `http` on `localhost`, `127.0.0.1` or `[::1]`. OAuth requests
+  don't reach private, loopback or link-local addresses unless the MCP server's own URL is
+  local (`localhost` or a non-global IP address, for development) or the issuer is listed by
+  name in `authorization_servers`. They read at most 1 MiB of each response.
 - It identifies itself with `client_id` and `client_secret` when given, else its
   `client_metadata_url` (a Client ID Metadata Document) where the authorization server
   supports them, else by Dynamic Client Registration.
@@ -837,8 +851,14 @@ such as `tls.Unaudited`, provided once at `main`).
   and `read_directory(uri)`. Loading reads only the `SKILL.md`, and reading checks each file's
   size and digest against the entry, and a `SKILL.md`'s frontmatter too. A mismatch, or a file
   the entry doesn't list, fails `ClientError.Verification`, and the content must not be used.
+- **Timeouts:** `ClientConfig.timeout_ms` (default 60 000) bounds each whole exchange, a
+  request, discovery, resuming a 2025-11-25 stream or an OAuth exchange, however the server
+  keeps it going; past it the call fails `Transport`. The session's standalone stream and
+  `events/stream` are long-lived and have no such bound. A 2025-11-25 stream's `retry` is
+  honored up to 30 s.
 - **Failures:** `mcpx.ClientError` is `Transport`, `Rpc { code, message, data }`, `Protocol`,
-  `Verification`, `Auth`, or `Unauthorized` (a refusal authorizing didn't fix).
+  `Verification`, `Auth`, or `Unauthorized` (a refusal authorizing didn't fix). A peer's body
+  quoted in an error is cut to 512 bytes.
 
 ## stdio
 

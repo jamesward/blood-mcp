@@ -26,6 +26,13 @@ pub struct mcpx.OAuthConfig {
     /// Use the `client_credentials` grant with `client_id` and `client_secret`, for a client
     /// acting on its own behalf.
     pub client_credentials: bool = false
+    /// The issuers of the authorization servers the client trusts. When not empty, the one the
+    /// MCP server's metadata names must be listed (a trailing slash aside), at the first
+    /// discovery and when the server moves. A `client_secret` is sent only to a listed issuer,
+    /// so with a secret this must name the issuer. A listed issuer may be on a private address.
+    /// `"*"` trusts any issuer (but not a private address): for tests and the conformance
+    /// client only.
+    pub authorization_servers: Vec<str> = []
 }
 
 /// What the client learned and holds for one authorization server.
@@ -44,6 +51,8 @@ pub struct mcpx.OAuthSession {
     /// `client_secret_basic` or `client_secret_post`, for a client with a secret.
     pub auth_method: str = "client_secret_basic"
     pub scopes: Vec<str> = []
+    /// How exchanges with this authorization server reach the network.
+    priv net: mcpx.OAuthNet = mcpx.OAuthNet {}
 }
 
 /// What a request has tried so far to get authorized.
@@ -80,17 +89,17 @@ pub fn mcpx.Client.reauthorize(mut c: mcpx.Client, status: u16, challenge: str, 
         // A fresh token was refused too: maybe the server moved to another authorization server.
         if tries.rediscovered { return false }
         tries.rediscovered = true
-        let current = mcpx.current_authorization_server(c.config.url)
+        let current = mcpx.current_authorization_server(c.config.url, mcpx.prm_net(c.config.url, c.config.timeout_ms))
         if current.is_empty() || mcpx.trim_slash(current) == mcpx.trim_slash(c.oauth.issuer) { return false }
         if !cfg.client_id.is_empty() {
             fail mcpx.ClientError.Auth { detail: "the authorization server changed from ${c.oauth.issuer} to ${current}, and the pre-registered client id belongs to the old one" }
         }
-        c.oauth = mcpx.oauth_resolve(c.config.url, cfg, "")?
+        c.oauth = mcpx.resolve_with(c.config.url, cfg, "", c.config.timeout_ms)?
         c.oauth.token = mcpx.oauth_new_token(c.oauth, cfg)?
         return true
     }
     tries.refreshed = true
-    if !c.oauth.resolved { c.oauth = mcpx.oauth_resolve(c.config.url, cfg, challenge)? }
+    if !c.oauth.resolved { c.oauth = mcpx.resolve_with(c.config.url, cfg, challenge, c.config.timeout_ms)? }
     if !c.oauth.refresh_token.is_empty() {
         let refreshed = try mcpx.oauth_refresh(c.oauth)
         if refreshed is .Ok((token, refresh)) {
@@ -119,14 +128,20 @@ priv fn mcpx.oauth_token_pair(s: mcpx.OAuthSession, cfg: mcpx.OAuthConfig) -> (s
             std.url.push_query(mut form, "scope", std.text.join(cfg.scopes, " "), .Percent)
         }
         let client = mcp.oauth.ClientCredentials { client_id: cfg.client_id.clone(), client_secret: .Some(cfg.client_secret.clone()), auth_method: .ClientSecretBasic }
-        return mcpx.token_request(s.token_endpoint, client, form)?
+        return mcpx.token_request(s.net, s.token_endpoint, client, form)?
     }
     mcpx.authorization_code_flow(s, cfg)?
 }
 
 /// Finds the authorization server for the MCP server at `url` and identifies the client
-/// there. `challenge` is the `WWW-Authenticate` of the refusal, or `""`.
+/// there. `challenge` is the `WWW-Authenticate` of the refusal, or `""`. Each exchange may take
+/// 60 seconds; a `Client` uses its `timeout_ms`.
 pub fn mcpx.oauth_resolve(url: str, cfg: mcpx.OAuthConfig, challenge: str) -> mcpx.OAuthSession needs { mcpx.ClientIo } fails { mcpx.ClientError } {
+    mcpx.resolve_with(url, cfg, challenge, 60_000)?
+}
+
+/// `oauth_resolve`, each exchange taking at most `timeout_ms`.
+priv fn mcpx.resolve_with(url: str, cfg: mcpx.OAuthConfig, challenge: str, timeout_ms: u64) -> mcpx.OAuthSession needs { mcpx.ClientIo } fails { mcpx.ClientError } {
     let bearer = mcpx.bearer_challenge(challenge)
     let advertised = bearer.resource_metadata ?? ""
     let named: Vec<str> = [advertised.clone()]
@@ -137,16 +152,18 @@ pub fn mcpx.oauth_resolve(url: str, cfg: mcpx.OAuthConfig, challenge: str) -> mc
     } else {
         named
     }
-    let prm_found = mcpx.first_json(candidates)
+    for u in candidates { mcpx.require_oauth_url(u, "the protected resource metadata URL")? }
+    let prm_found = mcpx.first_json(mcpx.prm_net(url, timeout_ms), candidates)
     let (resource, meta, prm) = match prm_found {
         .Some((prm_url, prm)) => {
             let resource = (prm.get_view("resource") ?? std.json.Value.Null).as_str() ?? fail mcpx.ClientError.Auth { detail: "the metadata at ${prm_url} has no resource" }
-            if !mcpx.resource_matches(resource, url) {
-                fail mcpx.ClientError.Auth { detail: "the metadata's resource ${resource} isn't the MCP server ${url}: refusing to ask for a token for another resource" }
+            if !mcpx.resource_matches(resource, url, prm_url) {
+                fail mcpx.ClientError.Auth { detail: "the metadata's resource ${clip(resource)} at ${prm_url} isn't the MCP server ${url}: refusing to ask for a token for another resource" }
             }
             let servers = prm.get_view("authorization_servers") ?? std.json.Value.Null
             let issuer = (servers.at_view(0) ?? std.json.Value.Null).as_str() ?? fail mcpx.ClientError.Auth { detail: "the metadata at ${prm_url} names no authorization server" }
-            (resource, mcpx.as_metadata(issuer)?, prm.clone())
+            mcpx.check_issuer(cfg, issuer)?
+            (resource, mcpx.as_metadata_with(issuer, mcpx.issuer_net(url, cfg, issuer, timeout_ms))?, prm.clone())
         },
         // A server that names no metadata and has none predates RFC 9728 (2025-03-26): its
         // origin is the authorization server, with default endpoints if it has no metadata.
@@ -156,7 +173,8 @@ pub fn mcpx.oauth_resolve(url: str, cfg: mcpx.OAuthConfig, challenge: str) -> mc
                 .Ok(u) => u.origin(),
                 .Err(e) => fail mcpx.ClientError.Auth { detail: "${url} isn't a URL: ${std.text.show(e)}" },
             }
-            let meta = (try mcpx.as_metadata(origin)).ok() ?? mcpx.AsMetadata {
+            mcpx.check_issuer(cfg, origin)?
+            let meta = (try mcpx.as_metadata_with(origin, mcpx.issuer_net(url, cfg, origin, timeout_ms))).ok() ?? mcpx.AsMetadata {
                 issuer: origin.clone(),
                 authorization_endpoint: "${origin}/authorize",
                 token_endpoint: "${origin}/token",
@@ -165,6 +183,8 @@ pub fn mcpx.oauth_resolve(url: str, cfg: mcpx.OAuthConfig, challenge: str) -> mc
             (url.clone(), meta, std.json.Value.Null)
         },
     }
+    mcpx.require_endpoints(meta)?
+    let net = mcpx.issuer_net(url, cfg, meta.issuer, timeout_ms)
     let scopes = if !cfg.scopes.is_empty() {
         cfg.scopes.clone()
     } else {
@@ -192,6 +212,7 @@ pub fn mcpx.oauth_resolve(url: str, cfg: mcpx.OAuthConfig, challenge: str) -> mc
         authorization_endpoint: meta.authorization_endpoint.clone(),
         token_endpoint: meta.token_endpoint.clone(),
         scopes,
+        net,
     }
     if cfg.client_credentials {
         session.client_id = cfg.client_id.clone()
@@ -204,7 +225,7 @@ pub fn mcpx.oauth_resolve(url: str, cfg: mcpx.OAuthConfig, challenge: str) -> mc
     } else if !cfg.client_metadata_url.is_empty() && meta.cimd_supported {
         session.client_id = cfg.client_metadata_url.clone()
     } else if !meta.registration_endpoint.is_empty() {
-        let (id, secret, method) = mcpx.register_client(meta.registration_endpoint, cfg, session.scopes)?
+        let (id, secret, method) = mcpx.register_client(net, meta.registration_endpoint, cfg, session.scopes)?
         session.client_id = id
         session.client_secret = secret
         if method == "client_secret_basic" || method == "client_secret_post" { session.auth_method = method }
@@ -231,14 +252,21 @@ pub struct mcpx.AsMetadata {
 }
 
 /// The metadata of the authorization server `issuer`, from its well-known URLs in the order
-/// the spec gives. Its `issuer` must be `issuer` exactly (RFC 8414 §3.3).
+/// the spec gives. Its `issuer` must be `issuer` exactly (RFC 8414 §3.3), and `https` (or
+/// `http` on a loopback host). Private addresses are refused, and each exchange may take 60
+/// seconds.
 pub fn mcpx.as_metadata(issuer: str) -> mcpx.AsMetadata needs { mcpx.ClientIo } fails { mcpx.ClientError } {
+    mcpx.as_metadata_with(issuer, mcpx.OAuthNet {})?
+}
+
+priv fn mcpx.as_metadata_with(issuer: str, net: mcpx.OAuthNet) -> mcpx.AsMetadata needs { mcpx.ClientIo } fails { mcpx.ClientError } {
+    mcpx.require_oauth_url(issuer, "the authorization server")?
     let urls = mcp.oauth.auth_server_metadata_urls(issuer) catch {
         e => fail mcpx.ClientError.Auth { detail: "no metadata URL for ${issuer}: ${e.message}" }
     }
-    let (_, m) = mcpx.first_json(urls) ?? fail mcpx.ClientError.Auth { detail: "no authorization server metadata for ${issuer}" }
+    let (_, m) = mcpx.first_json(net, urls) ?? fail mcpx.ClientError.Auth { detail: "no authorization server metadata for ${issuer}" }
     let declared = (m.get_view("issuer") ?? std.json.Value.Null).as_str() ?? ""
-    if declared != issuer { fail mcpx.ClientError.Auth { detail: "the authorization server metadata names issuer ${declared}, not ${issuer}" } }
+    if declared != issuer { fail mcpx.ClientError.Auth { detail: "the authorization server metadata names issuer ${clip(declared)}, not ${issuer}" } }
     mcpx.AsMetadata {
         issuer: declared,
         authorization_endpoint: mcpx.json_str(m, "authorization_endpoint"),
@@ -263,15 +291,16 @@ priv fn mcpx.json_strs(v: std.json.Value, key: str) -> Vec<str> {
 }
 
 /// The authorization server the MCP server's metadata names now, or `""`.
-priv fn mcpx.current_authorization_server(url: str) -> str needs { mcpx.ClientIo } {
+priv fn mcpx.current_authorization_server(url: str, net: mcpx.OAuthNet) -> str needs { mcpx.ClientIo } {
     let urls = (try mcp.oauth.protected_resource_metadata_urls(url)).ok() ?? return ""
-    let (_, prm) = mcpx.first_json(urls) ?? return ""
+    let allowed = urls.filter { u => mcpx.oauth_url_allowed(u) }
+    let (_, prm) = mcpx.first_json(net, allowed) ?? return ""
     let servers = prm.get_view("authorization_servers") ?? std.json.Value.Null
     (servers.at_view(0) ?? std.json.Value.Null).as_str() ?? ""
 }
 
 /// Registers the client (RFC 7591): its id, secret and token endpoint authentication method.
-priv fn mcpx.register_client(endpoint: str, cfg: mcpx.OAuthConfig, scopes: Vec<str>) -> (str, str, str) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
+priv fn mcpx.register_client(net: mcpx.OAuthNet, endpoint: str, cfg: mcpx.OAuthConfig, scopes: Vec<str>) -> (str, str, str) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
     let loopback = match try std.url.parse(cfg.redirect_uri) {
         .Ok(u) => u.scheme == "http" && (u.host == "127.0.0.1" || u.host == "localhost" || u.host == "[::1]" || u.host == "::1"),
         .Err(_) => false,
@@ -283,8 +312,8 @@ priv fn mcpx.register_client(endpoint: str, cfg: mcpx.OAuthConfig, scopes: Vec<s
     }
     let req = http.ClientRequest.post(endpoint).with_json_body(body)
     let req = (try req.clone().with_header("Accept", "application/json")).ok() ?? req
-    let (status, _, text) = mcpx.oauth_exchange(req)?
-    if status < 200 || status >= 300 { fail mcpx.ClientError.Auth { detail: "client registration at ${endpoint} answered ${status}: ${text}" } }
+    let (status, _, text) = mcpx.oauth_exchange(net, req)?
+    if status < 200 || status >= 300 { fail mcpx.ClientError.Auth { detail: "client registration at ${endpoint} answered ${status}: ${clip(text)}" } }
     let got = mcp.oauth.parse_dcr_response(text) catch {
         e => fail mcpx.ClientError.Auth { detail: "client registration answered badly: ${e.message}" }
     }
@@ -312,8 +341,8 @@ priv fn mcpx.authorization_code_flow(s: mcpx.OAuthSession, cfg: mcpx.OAuthConfig
         e => fail mcpx.ClientError.Auth { detail: "can't build the authorization request: ${e.message}" }
     }
     let req = http.ClientRequest.get(url)
-    let (status, location, text) = mcpx.oauth_exchange(req)?
-    if location.is_empty() { fail mcpx.ClientError.Auth { detail: "the authorization endpoint answered ${status} without a redirect: ${text}" } }
+    let (status, location, text) = mcpx.oauth_exchange(s.net, req)?
+    if location.is_empty() { fail mcpx.ClientError.Auth { detail: "the authorization endpoint answered ${status} without a redirect: ${clip(text)}" } }
     // RFC 9207 `iss` is checked before anything else in the response.
     let answer = mcp.oauth.validate_callback(location, state, s.issuer, s.iss_supported) catch {
         e => fail mcpx.ClientError.Auth { detail: "the authorization response is refused: ${e.message}" }
@@ -326,7 +355,7 @@ priv fn mcpx.authorization_code_flow(s: mcpx.OAuthSession, cfg: mcpx.OAuthConfig
     let form = mcp.oauth.encode_code_exchange_form(mcp.oauth.CodeExchangeRequest { code, redirect_uri: cfg.redirect_uri.clone(), code_verifier: pkce.verifier.clone(), resource: s.resource.clone(), client: client.clone() }) catch {
         e => fail mcpx.ClientError.Auth { detail: "can't build the token request: ${e.message}" }
     }
-    mcpx.token_request(s.token_endpoint, client, form)?
+    mcpx.token_request(s.net, s.token_endpoint, client, form)?
 }
 
 /// A refreshed access token, and the new refresh token if one came.
@@ -335,7 +364,7 @@ priv fn mcpx.oauth_refresh(s: mcpx.OAuthSession) -> (str, str) needs { mcpx.Clie
     let form = mcp.oauth.encode_refresh_form(mcp.oauth.RefreshRequest { refresh_token: s.refresh_token.clone(), resource: s.resource.clone(), client: client.clone() }) catch {
         e => fail mcpx.ClientError.Auth { detail: "can't build the refresh request: ${e.message}" }
     }
-    mcpx.token_request(s.token_endpoint, client, form)?
+    mcpx.token_request(s.net, s.token_endpoint, client, form)?
 }
 
 /// How the client authenticates at the token endpoint: `auth_method` with a secret, else as a
@@ -348,7 +377,7 @@ priv fn mcpx.token_client(s: mcpx.OAuthSession) -> mcp.oauth.ClientCredentials {
 
 /// POSTs `form` (which carries the client's credentials unless they go in `Basic`) to the token
 /// endpoint: the access token and refresh token.
-priv fn mcpx.token_request(endpoint: str, client: mcp.oauth.ClientCredentials, form: str) -> (str, str) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
+priv fn mcpx.token_request(net: mcpx.OAuthNet, endpoint: str, client: mcp.oauth.ClientCredentials, form: str) -> (str, str) needs { mcpx.ClientIo } fails { mcpx.ClientError } {
     if endpoint.is_empty() { fail mcpx.ClientError.Auth { detail: "the authorization server has no token endpoint" } }
     let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
     if client.auth_method is .ClientSecretBasic {
@@ -361,18 +390,103 @@ priv fn mcpx.token_request(endpoint: str, client: mcp.oauth.ClientCredentials, f
     for (n, v) in headers {
         req = (try req.clone().with_header(n, v)).ok() ?? req
     }
-    let (status, _, text) = mcpx.oauth_exchange(req)?
-    if status < 200 || status >= 300 { fail mcpx.ClientError.Auth { detail: "the token endpoint answered ${status}: ${text}" } }
+    let (status, _, text) = mcpx.oauth_exchange(net, req)?
+    if status < 200 || status >= 300 { fail mcpx.ClientError.Auth { detail: "the token endpoint answered ${status}: ${clip(text)}" } }
     let tokens = mcp.oauth.parse_token_response(text, (mcpx.wall_ms() / 1_000).to_i64()) catch {
         e => fail mcpx.ClientError.Auth { detail: "the token response is refused: ${e.message}" }
     }
     (tokens.access_token.clone(), tokens.refresh_token ?? "")
 }
 
+/// How OAuth exchanges reach the network: whether private addresses may be dialed, and how
+/// long one exchange may take in all.
+@derive(Copy)
+priv struct mcpx.OAuthNet {
+    allow_private: bool = false
+    timeout_ms: u64 = 60_000
+}
+
+/// The most of an OAuth response the client reads.
+const MAX_OAUTH_BODY: u64 = 1_048_576
+
+/// The network policy for the MCP server's own metadata: private addresses only for a local
+/// server.
+priv fn mcpx.prm_net(url: str, timeout_ms: u64) -> mcpx.OAuthNet {
+    mcpx.OAuthNet { allow_private: mcpx.local_server(url), timeout_ms }
+}
+
+/// The network policy for authorization server `issuer`: private addresses for a local MCP
+/// server, or an issuer the config lists by name.
+priv fn mcpx.issuer_net(url: str, cfg: mcpx.OAuthConfig, issuer: str, timeout_ms: u64) -> mcpx.OAuthNet {
+    mcpx.OAuthNet { allow_private: mcpx.local_server(url) || mcpx.issuer_listed(cfg, issuer, false), timeout_ms }
+}
+
+/// Whether the MCP server at `url` is a local one, for development: `localhost`, or a
+/// non-global IP literal.
+priv fn mcpx.local_server(url: str) -> bool {
+    let u = (try std.url.parse(url)).ok() ?? return false
+    let host = if u.host.starts_with("[") && u.host.ends_with("]") && u.host.len() > 2 { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
+    u.host == "localhost" || http.is_private(host)
+}
+
+/// Whether `host` (as `std.url` writes it) is a loopback host name or address.
+priv fn mcpx.loopback_host(host: str) -> bool { host == "localhost" || host == "127.0.0.1" || host == "[::1]" }
+
+/// Whether the client may use `url` for OAuth (RFC 8414 §2, OAuth 2.1 §1.5): `https`, or
+/// `http` on a loopback host.
+priv fn mcpx.oauth_url_allowed(url: str) -> bool {
+    let u = (try std.url.parse(url)).ok() ?? return false
+    u.scheme == "https" || (u.scheme == "http" && mcpx.loopback_host(u.host))
+}
+
+/// Fails `Auth` for a URL `oauth_url_allowed` refuses.
+priv fn mcpx.require_oauth_url(url: str, what: str) fails { mcpx.ClientError } {
+    if !mcpx.oauth_url_allowed(url) {
+        fail mcpx.ClientError.Auth { detail: "refusing ${what} ${clip(url)}: OAuth needs https, or http on a loopback host" }
+    }
+}
+
+/// Fails `Auth` when an endpoint in `meta` isn't one `oauth_url_allowed` accepts.
+priv fn mcpx.require_endpoints(meta: mcpx.AsMetadata) fails { mcpx.ClientError } {
+    if !meta.authorization_endpoint.is_empty() { mcpx.require_oauth_url(meta.authorization_endpoint, "the authorization endpoint")? }
+    if !meta.token_endpoint.is_empty() { mcpx.require_oauth_url(meta.token_endpoint, "the token endpoint")? }
+    if !meta.registration_endpoint.is_empty() { mcpx.require_oauth_url(meta.registration_endpoint, "the registration endpoint")? }
+}
+
+/// Whether `issuer` is in `cfg.authorization_servers` (a trailing slash aside). `"*"` counts
+/// only when `wildcard`.
+priv fn mcpx.issuer_listed(cfg: mcpx.OAuthConfig, issuer: str, wildcard: bool) -> bool {
+    for s in cfg.authorization_servers {
+        if s == "*" {
+            if wildcard { return true }
+        } else if mcpx.trim_slash(s) == mcpx.trim_slash(issuer) {
+            return true
+        }
+    }
+    false
+}
+
+/// Fails `Auth` unless the client may use authorization server `issuer`: listed when the
+/// config lists any, and listed whenever the client has a secret to send it.
+priv fn mcpx.check_issuer(cfg: mcpx.OAuthConfig, issuer: str) fails { mcpx.ClientError } {
+    if cfg.authorization_servers.is_empty() {
+        if !cfg.client_secret.is_empty() || cfg.client_credentials {
+            fail mcpx.ClientError.Auth { detail: "the MCP server names authorization server ${clip(issuer)}, and the client secret is sent only to an issuer listed in OAuthConfig.authorization_servers: list the issuer to trust it" }
+        }
+        return
+    }
+    if !mcpx.issuer_listed(cfg, issuer, true) {
+        fail mcpx.ClientError.Auth { detail: "the MCP server names authorization server ${clip(issuer)}, which isn't in OAuthConfig.authorization_servers" }
+    }
+}
+
 /// One OAuth exchange, redirects not followed: status, `Location`, body.
-priv fn mcpx.oauth_exchange(req: http.ClientRequest) -> (u16, str, str) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mcpx.ClientError } {
+priv fn mcpx.oauth_exchange(net: mcpx.OAuthNet, req: http.ClientRequest) -> (u16, str, str) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mcpx.ClientError } {
+    let t = net.timeout_ms
+    let timed = req.clone().with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: t, total_ms: t, idle_ms: t })
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: net.allow_private, max_body_bytes: .Some(MAX_OAUTH_BODY) }
     try {
-        let s = http.HttpStream.open(req, stream_config())?
+        let s = http.HttpStream.open(timed, config)?
         defer http.HttpStream.close(move s)
         let location = s.header("location") ?? ""
         let body = s.read_all_bytes()?
@@ -383,11 +497,11 @@ priv fn mcpx.oauth_exchange(req: http.ClientRequest) -> (u16, str, str) needs { 
 }
 
 /// The first of `urls` that answers a JSON object, with that object.
-priv fn mcpx.first_json(urls: Vec<str>) -> Option<(str, std.json.Value)> needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn mcpx.first_json(net: mcpx.OAuthNet, urls: Vec<str>) -> Option<(str, std.json.Value)> needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for u in urls {
         let req = http.ClientRequest.get(u)
         let req = (try req.clone().with_header("Accept", "application/json")).ok() ?? req
-        let got = try mcpx.oauth_exchange(req)
+        let got = try mcpx.oauth_exchange(net, req)
         let .Ok((status, _, text)) = got else { continue }
         if status != 200 { continue }
         let v = (try std.json.Value.parse(text)).ok() ?? continue
@@ -396,13 +510,21 @@ priv fn mcpx.first_json(urls: Vec<str>) -> Option<(str, std.json.Value)> needs {
     .None
 }
 
-/// Whether metadata `resource` is the MCP server at `url` (RFC 9728 §3.3): same origin, and
-/// its path is the server's or a prefix of it.
-pub fn mcpx.resource_matches(resource: str, url: str) -> bool {
+/// Whether metadata `resource`, fetched from `metadata_url`, is the MCP server at `url` (RFC
+/// 9728 §3.3): the server's URL itself (a trailing slash aside), or its origin or a parent
+/// path of it when the metadata came from the well-known URL of that `resource`
+/// (`<origin>/.well-known/oauth-protected-resource<path>`). Cloudflare's workers-oauth-provider
+/// names its origin that way for an endpoint under it. Metadata served anywhere else can't
+/// claim a wider resource than the server.
+pub fn mcpx.resource_matches(resource: str, url: str, metadata_url: str) -> bool {
     if !mcpx.same_origin(resource, url) { return false }
     let r = mcpx.trim_slash(path_of(resource))
     let s = mcpx.trim_slash(path_of(url))
-    r.is_empty() || r == "/" || s == r || s.starts_with("${r}/")
+    if s == r { return true }
+    let parent = r.is_empty() || r == "/" || s.starts_with("${r}/")
+    if !parent { return false }
+    let own = (try mcp.oauth.protected_resource_metadata_urls(resource)).ok() ?? return false
+    own.len() > 0 && mcpx.trim_slash(own[0]) == mcpx.trim_slash(metadata_url)
 }
 
 /// Whether `a` and `b` are URLs of one origin (RFC 6454): scheme, host and port, with the
