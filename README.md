@@ -441,7 +441,10 @@ choices), and `Option`s of these (optional).
 Because the handler runs again on each round, anything it did before asking happens again.
 `mcpx.ask_all(ctx, requests, state)` asks for several inputs at once and sets the
 `requestState` the client carries to the next round, readable there as `ctx.request_state`.
-The server signs it with a per-process key, so a client can't forge it. A request for input
+The server signs it with a per-process key, together with the caller's principal, the method,
+the tool or prompt name or resource URI, and the time it was issued. A retry with a state that
+was forged, issued for another caller or request, or issued more than
+`Server.request_state_ttl_ms` ago (default 10 minutes) fails `-32602`. A request for input
 the client didn't declare a capability for fails `-32021`.
 
 ## Tasks
@@ -473,6 +476,14 @@ priv layer ReportTools: mcpx.Tools needs { std.sys.Clock } {
 - A finished task stays readable for `task_ttl_ms` (default 10 minutes), and `tasks/get`
   suggests polling every `task_poll_ms` (default 500).
 - A `required` tool fails `-32021` for a client without the extension.
+- The server holds at most `max_tasks` tasks (default 10,000) and `max_tasks_per_client` per
+  identified client (default 100, see [Who the client is](#who-the-client-is)), counting
+  finished ones until they expire. Past either, the call fails `-32603` with the limit in
+  `data` (`{"limit":"tasksPerClient","max":100}`). Clients nothing identifies share one key,
+  which only `max_tasks` bounds.
+- A task created by an authenticated caller is bound to that principal: `tasks/get`,
+  `tasks/update` and `tasks/cancel` from anyone else fail `-32602` as for an unknown task.
+  Without authentication, anyone who has a task's id (128 random bits) can reach it.
 - A tool named in `deferred_task_tools` doesn't start as a task. It can gather input through
   multi-round requests first, then call `mcpx.start_task(ctx)` to answer with the task and
   continue in it.
@@ -639,6 +650,9 @@ let config = mcpx.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
   `suspend_min_attempts` (100) POSTs in `suspend_window_ms` (an hour) is suspended; one POST
   probes it every `probe_after_ms`, and a refresh resumes it. A subscription the check function
   ends gets a `terminated` envelope.
+- **Fairness.** The workers take turns between clients, so one client's backlog doesn't starve
+  the others, and at most `max_in_flight_per_host` (1) POSTs go to one host (host and port) at
+  once, so a slow endpoint holds up one worker while other hosts' deliveries go out.
 - **Limits.** `max_subscriptions` (10,000) in all, `max_per_url` (100) per client and URL, and
   `max_per_client` (1,000) per identified client, past which `events/subscribe` is
   `ResourceExhausted` (`-32025`). The client is the caller's principal, else its IP address

@@ -6,7 +6,8 @@
 ///   gets an `InputRequiredResult` listing what to answer, by key. The client retries the same
 ///   request with `inputResponses` under those keys, and the handler runs again from the start,
 ///   this time getting its answers. A handler keeps state across rounds in `requestState`,
-///   which the server signs so a client can't forge it.
+///   which the server signs, with the caller, method, target and issue time, so a client
+///   can't forge it, replay it to another request, or use it past `mcpx.Server.request_state_ttl_ms`.
 /// - On 2025-11-25 each request goes to the client on the request's SSE stream, and the handler
 ///   waits for the answer.
 namespace mcpx
@@ -128,19 +129,67 @@ pub fn mcpx.elicited(answer: std.json.Value) -> mcpx.Elicited {
     mcpx.Elicited { action, content: answer.get("content") ?? std.json.Value.Null }
 }
 
-/// `state` signed for a client to carry: base64url of the state, `.`, and a keyed BLAKE3 MAC.
-pub fn mcpx.sign_state(key: [u8; 32], state: str) -> str {
-    let bytes = std.bytes.of_str(state)
-    let mac = std.hash.blake3_keyed(key, bytes.view_of())
-    "${std.enc.base64_str(bytes.view_of(), .UrlNoPad)}.${std.enc.base64_str(mac[0..32], .UrlNoPad)}"
+/// What a signed `requestState` is bound to. A state verifies only for the caller, method and
+/// target it was issued to, so a client can't carry one to another user, tool, prompt or
+/// resource.
+pub struct mcpx.StateScope {
+    /// Who the caller is (see `mcpx.principal_identity`), or `""` when unauthenticated.
+    pub principal: str = ""
+    /// The request's method, such as `tools/call`.
+    pub method: str = ""
+    /// The tool or prompt name, or the resource URI; `""` for other methods.
+    pub target: str = ""
 }
 
-/// The state inside `signed`, when its MAC checks out under `key`.
-pub fn mcpx.verify_state(key: [u8; 32], signed: str) -> Option<str> {
-    let dot = (try signed.rfind(".")).ok() ?? return .None
-    let body = (try std.enc.base64_decode_vec(std.bytes.of_str(signed[0..dot]).view_of(), .UrlNoPad)).ok() ?? return .None
-    let mac = (try std.enc.base64_decode_vec(std.bytes.of_str(signed[dot + 1..signed.len()]).view_of(), .UrlNoPad)).ok() ?? return .None
-    let want = std.hash.blake3_keyed(key, body.view_of())
+/// The scope of a request for `method` with `params`, from `principal` (`mcpx.Principal` as JSON
+/// text, or `""`).
+pub fn mcpx.state_scope(principal: str, method: str, params: std.json.Value) -> mcpx.StateScope {
+    let who = mcpx.principal_identity(principal)
+    let field = if method == "resources/read" { "uri" } else if method == "tools/call" || method == "prompts/get" { "name" } else { "" }
+    let target = if field.is_empty() { "" } else { (params.get_view(field) ?? std.json.Value.Null).as_str() ?? "" }
+    mcpx.StateScope { principal: who, method: method.clone(), target }
+}
+
+/// Who `principal` (`mcpx.Principal` as JSON text, or `""`) is: its issuer, subject and client
+/// id, which stay the same when its token is refreshed. `""` for no principal.
+pub fn mcpx.principal_identity(principal: str) -> str {
+    if principal.is_empty() { return "" }
+    let p = (try std.json.decode<mcpx.Principal>(principal)).ok() ?? mcpx.Principal {}
+    "${std.json.encode(p.issuer)}|${std.json.encode(p.subject)}|${std.json.encode(p.client_id)}"
+}
+
+/// `state` signed for a client to carry: base64url of the state, `.`, the time it was issued
+/// (`issued_ms`, `std.sys.Clock.now` milliseconds), `.`, and a keyed BLAKE3 MAC over the
+/// state, the time and `scope`.
+pub fn mcpx.sign_state(key: [u8; 32], scope: mcpx.StateScope, state: str, issued_ms: u64) -> str {
+    let mac = mcpx.state_mac(key, scope, "${issued_ms}", state)
+    "${std.enc.base64_str(std.bytes.of_str(state).view_of(), .UrlNoPad)}.${issued_ms}.${std.enc.base64_str(mac[0..32], .UrlNoPad)}"
+}
+
+/// The state inside `signed`, when its MAC checks out under `key` for `scope` and it was issued
+/// at most `ttl_ms` before `now_ms` (`0` is no limit).
+pub fn mcpx.verify_state(key: [u8; 32], scope: mcpx.StateScope, signed: str, now_ms: u64, ttl_ms: u64) -> Option<str> {
+    // The separators are ASCII, so the slices below fall on character boundaries.
+    let last = (try signed.rfind(".")).ok() ?? return .None
+    let head = signed[0..last].clone()
+    let dot = (try head.rfind(".")).ok() ?? return .None
+    let issued_text = head[dot + 1..head.len()].clone()
+    let issued = std.num.parse_u64(issued_text) ?? return .None
+    let body = (try std.enc.base64_decode_vec(std.bytes.of_str(head[0..dot]).view_of(), .UrlNoPad)).ok() ?? return .None
+    let mac = (try std.enc.base64_decode_vec(std.bytes.of_str(signed[last + 1..signed.len()]).view_of(), .UrlNoPad)).ok() ?? return .None
+    let state = (try std.text.from_utf8(body)).ok() ?? return .None
+    let want = mcpx.state_mac(key, scope, issued_text, state)
     if !std.crypto.ct_eq(mac.view_of(), want[0..32]) { return .None }
-    (try std.text.from_utf8(body)).ok()
+    if ttl_ms > 0 && (issued > now_ms || now_ms - issued > ttl_ms) { return .None }
+    .Some(state)
+}
+
+/// The MAC of a signed state: each field length-prefixed, so no two scopes share an input.
+priv fn mcpx.state_mac(key: [u8; 32], scope: mcpx.StateScope, issued: str, state: str) -> [u8; 32] {
+    let input = "mcpx.requestState.v2"
+    for f in [scope.principal.clone(), scope.method.clone(), scope.target.clone(), issued.clone(), state.clone()] {
+        input.push("|${f.len()}:")
+        input.push(f)
+    }
+    std.hash.blake3_keyed(key, std.bytes.of_str(input).view_of())
 }

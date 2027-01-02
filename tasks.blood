@@ -83,8 +83,11 @@ pub fn mcpx.start_task(ctx: mcpx.Ctx) -> mcpx.Ctx needs { mcpx.Sessions, std.sys
         ttl_ms: ctx.task_ttl_ms,
         poll_ms: ctx.task_poll_ms,
         expires_ns: std.sys.Clock.now() + ctx.task_ttl_ms * 1_000_000,
+        owner: ctx.client.clone(),
+        principal: mcpx.principal_identity(mcpx.Sessions.principal(ctx.session, ctx.stream)),
     }
-    mcpx.Sessions.task_put(task)
+    let full = mcpx.Sessions.task_put(task, ctx.max_tasks, ctx.max_tasks_per_client)
+    if !full.is_empty() { fail mcpx.too_many_tasks(full, if full == "tasks" { ctx.max_tasks } else { ctx.max_tasks_per_client }) }
     let t = mcpx.Sessions.task_get(id) ?? fail jsonrpc.RpcError.internal_error("the task wasn't stored")
     let task = mcpx.detailed_task(t)?.to_task()
     let (body, _) = mcp.tasks.encode_task_created(task) catch {
@@ -94,6 +97,17 @@ pub fn mcpx.start_task(ctx: mcpx.Ctx) -> mcpx.Ctx needs { mcpx.Sessions, std.sys
     mcpx.Sessions.set_stream_task(ctx.stream, id)
     let _ = mcpx.Sessions.reply(ctx.stream, mcpx.result_response(ctx.request_id, created))
     mcpx.Ctx { task_id: id, ..ctx.clone() }
+}
+
+/// The error for a task past limit `limit` (`"tasks"` or `"tasksPerClient"`) of `max`. The
+/// Tasks extension defines no code for it, and the request itself is valid, so it's JSON-RPC's
+/// `-32603` with the limit in `data`, shaped like the Events extension's `ResourceExhausted`.
+pub fn mcpx.too_many_tasks(limit: str, max: u64) -> jsonrpc.RpcError {
+    jsonrpc.RpcError {
+        code: jsonrpc.ERR_INTERNAL_ERROR,
+        message: "Too many tasks (${limit}: at most ${max})",
+        data: .Some("{\"limit\":${std.json.encode(limit)},\"max\":${max}}"),
+    }
 }
 
 /// Records how a task's handler ended: its result, its tool error (still `completed`, with
@@ -136,6 +150,10 @@ pub fn mcpx.task_method(ctx: mcpx.Ctx, method: str, params: std.json.Value) -> s
     if !mcpx.client_has_tasks(ctx) { fail mcp.tasks.missing_capability_error() }
     let id = (params.get_view("taskId") ?? std.json.Value.Null).as_str() ?? fail jsonrpc.RpcError.invalid_params("taskId is required")
     let t = mcpx.Sessions.task_get(id) ?? fail jsonrpc.RpcError.invalid_params("unknown task ${id}")
+    // A task bound to a caller is unknown to everyone else (the extension's task isolation).
+    if !t.principal.is_empty() && t.principal != mcpx.principal_identity(mcpx.Sessions.principal(ctx.session, ctx.stream)) {
+        fail jsonrpc.RpcError.invalid_params("unknown task ${id}")
+    }
     match method {
         "tasks/get" => mcpx.task_json(t)?,
         "tasks/update" => {

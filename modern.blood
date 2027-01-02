@@ -141,11 +141,13 @@ priv fn mcpx.modern_result(server: mcpx.Server, stream: u64, msg: mcpx.Incoming,
         .Some(k) => (k.request_state, match k.input_responses { .Some(o) => o.as_str().to_owned(), .None => "" }),
         .None => (Option<str>.None, ""),
     }
+    let principal = if stream > 0 { mcpx.Sessions.principal("", stream) } else { "" }
+    let scope = mcpx.state_scope(principal, method, msg.params)
+    let now_ms = std.sys.Clock.now() / 1_000_000
     let state = match signed {
-        .Some(text) => mcpx.verify_state(mcpx.Sessions.state_key(), text) ?? fail jsonrpc.RpcError.invalid_params("requestState failed its integrity check"),
+        .Some(text) => mcpx.verify_state(mcpx.Sessions.state_key(), scope, text, now_ms, server.request_state_ttl_ms) ?? fail jsonrpc.RpcError.invalid_params("requestState failed its integrity check: it is forged, was issued for another caller or request, or expired"),
         .None => "",
     }
-    let principal = if stream > 0 { mcpx.Sessions.principal("", stream) } else { "" }
     let client = if meta.client.is_empty() { mcpx.client_key(principal, "", "") } else { meta.client.clone() }
     let ctx = mcpx.Ctx {
         session: "",
@@ -162,6 +164,8 @@ priv fn mcpx.modern_result(server: mcpx.Server, stream: u64, msg: mcpx.Incoming,
         server_info: std.json.encode(server.info),
         client: client.clone(),
         endpoint: server.endpoint.clone(),
+        max_tasks: server.max_tasks,
+        max_tasks_per_client: server.max_tasks_per_client,
     }
     let result = if method == "server/discover" {
         mcpx.discover_result(server, mcpx.modern_events_client(meta))
@@ -192,7 +196,7 @@ priv fn mcpx.modern_result(server: mcpx.Server, stream: u64, msg: mcpx.Incoming,
                 }
                 if code == mcpx.INPUT_REQUIRED {
                     if !mcpx.may_ask(method) { fail jsonrpc.RpcError.internal_error("${method} can't ask the client for input") }
-                    return mcpx.input_required_result(server, data ?? "")?
+                    return mcpx.input_required_result(server, scope, data ?? "")?
                 }
                 if code == mcp.ERROR_RESOURCE_NOT_FOUND { fail jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message, data } }
                 fail jsonrpc.RpcError { code, message, data }
@@ -261,14 +265,15 @@ priv fn mcpx.discover_result(server: mcpx.Server, client: mcpx.EventsClient) -> 
 }
 
 /// The `InputRequiredResult` for a handler's input request (`data` from `mcpx.ask_all`).
-priv fn mcpx.input_required_result(server: mcpx.Server, data: str) -> str needs { mcpx.Sessions } fails { jsonrpc.RpcError } {
+/// Its `requestState` is signed for `scope`.
+priv fn mcpx.input_required_result(server: mcpx.Server, scope: mcpx.StateScope, data: str) -> str needs { mcpx.Sessions, std.sys.Clock } fails { jsonrpc.RpcError } {
     let v = std.json.Value.parse(data) catch {
         std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("malformed input request"),
     }
     let requests = (v.get_view("inputRequests") ?? std.json.Value.Null).encode()
     let state = (v.get_view("requestState") ?? std.json.Value.Null).as_str() ?? ""
     let out = "{\"resultType\":\"input_required\",\"inputRequests\":${requests}"
-    if !state.is_empty() { out.push(",\"requestState\":${std.json.encode(mcpx.sign_state(mcpx.Sessions.state_key(), state))}") }
+    if !state.is_empty() { out.push(",\"requestState\":${std.json.encode(mcpx.sign_state(mcpx.Sessions.state_key(), scope, state, std.sys.Clock.now() / 1_000_000))}") }
     out.push(",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${std.json.encode(server.info)}}}")
     out
 }

@@ -164,6 +164,11 @@ pub struct mcpx.TaskState {
     pub input_requests: Map<str, str> = Map.new()
     /// The client's answers so far, by key (each JSON text).
     pub responses: Map<str, str> = Map.new()
+    /// Who created it, for the limit per client (see `mcpx.client_key`).
+    pub owner: str = ""
+    /// The caller it's bound to (see `mcpx.principal_identity`): only that caller can read,
+    /// answer or cancel it. `""` when unauthenticated: then anyone who has its id can.
+    pub principal: str = ""
 }
 
 /// Whether `status` ends a task.
@@ -322,8 +327,11 @@ pub shareable service mcpx.Sessions {
     fn standalone_streams() -> Vec<u64>;
     /// The listen stream opened by the request with `subscription_id`, or `0`.
     fn listener_stream(subscription_id: str) -> u64;
-    /// Stores a new task.
-    fn task_put(task: mcpx.TaskState);
+    /// Stores a new task, unless `max_total` tasks are stored or `max_per_owner` of them belong
+    /// to its owner (`0` is no limit; the limit per owner applies only to identified clients, see
+    /// `mcpx.client_identified`). Expired tasks are dropped first. Answers `""` when stored, else
+    /// the limit it ran into: `"tasks"` or `"tasksPerClient"`.
+    fn task_put(task: mcpx.TaskState, max_total: u64, max_per_owner: u64) -> str;
     /// The task `id`, unless it doesn't exist or has expired.
     fn task_get(id: str) -> Option<mcpx.TaskState>;
     /// Replaces the task `id` with what `f` makes of it, unless it's already over. Answers
@@ -855,16 +863,25 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
             0u64
         }
     }
-    fn task_put(task: mcpx.TaskState) {
+    fn task_put(task: mcpx.TaskState, max_total: u64, max_per_owner: u64) -> str {
         let now = std.sys.Clock.now()
         std.sync.Shared.with_mutex(state) { mut s =>
             // Expired tasks nobody polls would otherwise stay for the life of the process.
             let dead: Vec<str> = []
+            let theirs = 0u64
             for id in s.tasks.keys_view() {
-                if s.tasks.get_view(id) is .Some(t) && t.ttl_ms > 0 && now > t.expires_ns { dead.push(id.clone()) }
+                let .Some(t) = s.tasks.get_view(id) else { continue }
+                if t.ttl_ms > 0 && now > t.expires_ns {
+                    dead.push(id.clone())
+                } else if t.owner == task.owner {
+                    theirs += 1
+                }
             }
             for id in dead { let _ = s.tasks.remove(id) }
+            if max_total > 0 && s.tasks.len() >= max_total { return "tasks" }
+            if max_per_owner > 0 && mcpx.client_identified(task.owner) && theirs >= max_per_owner { return "tasksPerClient" }
             s.tasks.insert(task.id.clone(), task.clone())
+            ""
         }
     }
     fn task_get(id: str) -> Option<mcpx.TaskState> {
@@ -964,7 +981,9 @@ pub layer mcpx.Sessions.Memory: mcpx.Sessions needs { std.sys.Net, std.sys.Poll,
 priv fn mcpx.random_key() -> [u8; 32] needs { std.sys.Random } {
     let out = [0u8; 32]
     let bytes = std.sys.Random.bytes(32) ?? []
-    for i in 0..std.num.min(bytes.len(), 32) { out[i] = bytes[i] }
+    // Indexing traps when the system gave fewer than 32 random bytes: a key of zeros would let
+    // anyone forge requestState.
+    for i in 0..32 { out[i] = bytes[i] }
     out
 }
 
