@@ -25,6 +25,7 @@ test "adversarial: pre_verified prefixes end at a URL boundary" {
     assert !mcpx.pre_verified(config, "https://hooks.example.com:444/a")
     assert mcpx.pre_verified(config, "https://other.example.com/x/y")
     assert !mcpx.pre_verified(config, "https://other.example.com/xy")
+    assert !mcpx.pre_verified(config, "https://hooks.example.comé/a")
 }
 
 test "adversarial: a skill file with a trailing dot segment or a backslash is refused" {

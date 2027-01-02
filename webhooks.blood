@@ -512,8 +512,9 @@ pub fn mcpx.pre_verified(config: mcpx.WebhookConfig, url: str) -> bool {
         // `https://hooks.example.com.attacker.net/`.
         if !url.starts_with(p) { continue }
         if p.ends_with("/") || url.len() == p.len() { return true }
-        let next = url[p.len()..p.len() + 1]
-        if next == "/" || next == "?" || next == "#" { return true }
+        // A byte, not a slice: the next character may be multibyte.
+        let next = url.byte(p.len())
+        if next == '/' || next == '?' || next == '#' { return true }
     }
     false
 }
