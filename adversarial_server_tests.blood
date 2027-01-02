@@ -1,0 +1,248 @@
+namespace mcpx
+
+// Regressions for the HTTP server's limits under hostile clients: the job queue, streams per
+// session, the auth check before a body is read, sessions per client at `max_sessions`, and
+// the introspection cache.
+
+/// Tools whose handlers don't check for cancellation: `slow` sleeps `ms`, `mark` counts its
+/// calls, and `count` answers how many `mark` calls ran.
+priv layer MarkTools: mcpx.Tools needs { std.sys.Clock } {
+    let marks: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn list() -> Vec<mcpx.Tool> { [mcpx.Tool { name: "slow" }, mcpx.Tool { name: "mark" }, mcpx.Tool { name: "count" }] }
+    fn call(_ctx: mcpx.Ctx, name: str, args: std.json.Value) -> mcpx.CallToolResult fails { mcpx.ToolError, jsonrpc.RpcError } {
+        match name {
+            "slow" => {
+                let ms = (args.get_view("ms") ?? std.json.Value.Null).as_i64() ?? 0
+                std.sys.Clock.sleep(std.time.millis(ms))
+                mcpx.CallToolResult.text("slept ${ms}")
+            },
+            "mark" => {
+                std.sync.Shared.with_mutex(marks) { mut n => n += 1 }
+                mcpx.CallToolResult.text("marked")
+            },
+            _ => mcpx.CallToolResult.text("marks ${std.sync.Shared.with_mutex(marks) { mut n => n }}"),
+        }
+    }
+}
+
+/// A 2026-07-28 `tools/call` of `tool`, with `args` (JSON). With a progress token its answer
+/// streams, so it holds no worker while it waits for a runner.
+priv fn marked_call(tool: str, args: str, streaming: bool) -> str {
+    let token = if streaming { "\"progressToken\":\"p\"," } else { "" }
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args},\"_meta\":{${token}\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: ${tool}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// Runs `body` against a `MarkTools` server serving with `config`.
+priv fn with_marks<R>(config: mcpx.HttpConfig, body: u16 -> R) -> R needs { mcpx.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = mcpx.listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { mcpx.serve_http(mcpx.Server { info: mcp.Implementation { name: "marks", version: "1" } }, config, listener) }
+        defer std.tasks.Task.cancel(move server)
+        body(port)
+    }
+}
+
+/// Sends `request` on a new connection and reads until the response head has come; the
+/// connection stays open.
+priv fn send_open(port: u16, request: str) -> (std.os.Fd, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut head, 4096)?
+    (move fd, std.text.from_utf8_lossy(head.view_of()))
+}
+
+test "adversarial server: past max_queued_jobs a request gets 503 with Retry-After, and nothing stays open" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, MarkTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
+        let got = with_marks(mcpx.HttpConfig { workers: 1, max_queued_jobs: 1 }) { port =>
+            try {
+                // One runs, one waits for the runner, and the third finds the queue full.
+                let (a, first) = send_open(port, marked_call("slow", "{\"ms\":800}", true))?
+                defer std.sys.Net.close_quiet(move a)
+                std.sys.Clock.sleep(std.time.millis(100))
+                let (b, second) = send_open(port, marked_call("slow", "{\"ms\":0}", true))?
+                defer std.sys.Net.close_quiet(move b)
+                let refused = exchange(port, marked_call("mark", "{}", true))
+                std.sys.Clock.sleep(std.time.millis(1_000))
+                (first, second, refused, exchange(port, marked_call("count", "{}", false)))
+            }
+        }?
+        let (first, second, refused, after) = got?
+        assert first.starts_with("HTTP/1.1 200")
+        assert second.starts_with("HTTP/1.1 200")
+        assert refused.status == 503
+        assert refused.head.lower().contains("retry-after: 1")
+        assert refused.body.contains("\"id\":7")
+        // The refused call never ran.
+        assert after.status == 200
+        assert after.body.contains("marks 0")
+    }
+}
+
+/// Sends `request` after one whose answer it leaves unread, then closes: a reset (RST).
+priv fn send_reset(port: u16, request: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET /nowhere HTTP/1.1\r\nHost: localhost\r\n\r\n${request}").view_of())?
+    let _ = std.test.wait_until(std.time.seconds(2), std.time.millis(5)) { => ((try std.sys.Net.readable(fd)).ok() ?? 0) > 0 }
+    std.sys.Clock.sleep(std.time.millis(100))
+}
+
+test "adversarial server: a 2026-07-28 job whose client left while it waited is dropped before it runs" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, MarkTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
+        let got = with_marks(mcpx.HttpConfig { workers: 1, keep_alive_ms: 0 }) { port =>
+            try {
+                let (a, _) = send_open(port, marked_call("slow", "{\"ms\":600}", true))?
+                defer std.sys.Net.close_quiet(move a)
+                std.sys.Clock.sleep(std.time.millis(100))
+                // Queued behind `slow`, then reset: an answer left unread makes the close a RST.
+                for streaming in [false, true] { send_reset(port, marked_call("mark", "{}", streaming))? }
+                exchange(port, marked_call("count", "{}", false))
+            }
+        }?
+        let after = got?
+        assert after.status == 200
+        assert after.body.contains("marks 0")
+    }
+}
+
+test "adversarial server: a session holds at most max_streams streams" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        let config = mcpx.HttpConfig { workers: 4, sessions: mcpx.SessionLimits { max_streams: 2 } }
+        let got = with_config(config) { port =>
+            try {
+                let s = session_of(post(port, ACCEPT_BOTH, INIT))
+                let get = "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nMcp-Session-Id: ${s}\r\n\r\n"
+                let (a, first) = send_open(port, get)?
+                defer std.sys.Net.close_quiet(move a)
+                let (b, second) = send_open(port, get)?
+                defer std.sys.Net.close_quiet(move b)
+                let third = exchange(port, get.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n"))
+                let call = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${s}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"test_simple_text\"}}")
+                (first, second, third, call)
+            }
+        }?
+        let (first, second, third, call) = got?
+        assert first.starts_with("HTTP/1.1 200")
+        assert second.starts_with("HTTP/1.1 200")
+        assert third.status == 429
+        assert third.body.contains("-32025") && third.body.contains("streamsPerSession")
+        assert call.status == 429
+        assert call.body.contains("\"id\":5")
+    }
+}
+
+/// Sends a POST head announcing a body it never sends, and answers what came back within 2 s
+/// (`""` for nothing).
+priv fn head_only(port: u16, headers: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: localhost:${port}\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}${headers}Content-Length: 1000000\r\n\r\n").view_of())?
+    let came = std.test.wait_until(std.time.seconds(2), std.time.millis(5)) { => ((try std.sys.Net.readable(fd)).ok() ?? 0) > 0 }
+    if !came { return "" }
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut out, 65_536)?
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "adversarial server: with auth, a POST without a bearer token is refused before its body is read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.TokenVerifier.Static(auth_tokens()), WhoTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
+        let got = with_auth_server { port =>
+            try { (head_only(port, "")?, head_only(port, "Authorization: Basic Z29vZA==\r\n")?, head_only(port, "Authorization: Bearer good\r\n")?) }
+        }?
+        let (missing, basic, bearer_head) = got?
+        assert missing.starts_with("HTTP/1.1 401")
+        assert missing.contains("WWW-Authenticate: Bearer realm=\"mcp\", resource_metadata=")
+        assert basic.starts_with("HTTP/1.1 401")
+        assert basic.contains("error=\"invalid_token\"")
+        // A bearer token gets its body read (and checked on a worker): here it never comes.
+        assert bearer_head == ""
+    }
+}
+
+/// `with_auth_server`, serving with `config`.
+priv fn with_auth_config<R>(config: mcpx.HttpConfig, body: u16 -> R) -> R needs { mcpx.Features, mcpx.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = mcpx.listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { mcpx.serve_http_auth(mcpx.Server { info: mcp.Implementation { name: "auth", version: "1" } }, config, auth_config(), listener) }
+        defer std.tasks.Task.cancel(move server)
+        body(port)
+    }
+}
+
+test "adversarial server: past max_sessions an initialize ends only its own client's session" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.TokenVerifier.Static(auth_tokens()), WhoTools, mcpx.Resources.None, mcpx.Prompts.None, mcpx.Completions.None, mcpx.Events.None, mcpx.Webhooks.None } {
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+        let (bob, ada_kept, again, ada_old) = with_auth_config(mcpx.HttpConfig { workers: 2, sessions: mcpx.SessionLimits { max_sessions: 1 } }) { port =>
+            let ada = session_of(post(port, bearer("good"), INIT))
+            let bob = post(port, bearer("other"), INIT)
+            let ada_kept = post(port, "${bearer("good")}Mcp-Session-Id: ${ada}\r\n", ping)
+            let again = post(port, bearer("good"), INIT)
+            let ada_old = post(port, "${bearer("good")}Mcp-Session-Id: ${ada}\r\n", ping)
+            (bob, ada_kept, again, ada_old)
+        }?
+        assert bob.status == 503
+        assert session_of(bob) == ""
+        assert ada_kept.status == 200
+        assert again.status == 200
+        assert ada_old.status == 404
+    }
+}
+
+test "adversarial server: sessions per client, and an unknown id closes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, mcpx.Sessions.Memory } {
+        let limits = mcpx.SessionLimits { max_sessions: 2, max_streams: 1 }
+        assert mcpx.Sessions.open_for("a1", limits, "ip:1")
+        wait_ms(10)
+        assert mcpx.Sessions.open_for("b1", limits, "ip:2")
+        wait_ms(10)
+        assert !mcpx.Sessions.open_for("c1", limits, "ip:3")
+        assert !mcpx.Sessions.exists("c1")
+        assert mcpx.Sessions.open_for("a2", limits, "ip:1")
+        assert !mcpx.Sessions.exists("a1") && mcpx.Sessions.exists("b1") && mcpx.Sessions.exists("a2")
+        // One stream per session here; none for a session that doesn't exist.
+        let s = mcpx.Sessions.open_request_stream("b1", .Sse)
+        assert s > 0
+        assert mcpx.Sessions.open_request_stream("b1", .Sse) == 0
+        assert mcpx.Sessions.open_request_stream("gone", .Sse) == 0
+        mcpx.Sessions.drop_stream(s)
+        assert mcpx.Sessions.open_request_stream("b1", .Sse) > 0
+        assert !mcpx.Sessions.close("nope")
+        assert mcpx.Sessions.close("b1")
+        assert !mcpx.Sessions.backlog(s + 1, 0).known
+    }
+}
+
+test "adversarial server: the introspection cache keys by hash, expires, evicts the oldest and caps calls" {
+    let config = mcpx.IntrospectionConfig { endpoint: "https://as.example/introspect", client_id: "rs", client_secret: "s", cache_entries: 2, max_concurrent: 1 }
+    let c = IntrospectionCache {}
+    let key = token_key("secret-token")
+    assert key.len() == 64 && !key.contains("secret")
+    assert cache_begin(mut c, key, 0, 1) is .Call
+    // The one call slot is taken.
+    assert cache_begin(mut c, token_key("other"), 0, 1) is .Busy
+    let p = mcpx.Principal { subject: "ada", expires_at: 1_030 }
+    cache_end(mut c, config, key, .Ok(p), 0, 1_000)
+    assert c.in_flight == 0
+    assert cache_begin(mut c, key, 29_000_000_000, 1) is .Hit(.Ok(_))
+    // Never reused past the token's `exp`, 30 s away, though `cache_ms` is 60 s.
+    assert cache_begin(mut c, key, 30_000_000_000, 1) is .Call
+    cache_end(mut c, config, "x", .Err(mcpx.AuthError.Unavailable { detail: "down" }), 0, 0)
+    assert !c.entries.contains("x")
+    // An inactive token's refusal is kept for 5 s.
+    cache_end(mut c, config, "inactive", .Err(mcpx.AuthError.Invalid { detail: "the token isn't active" }), 0, 0)
+    assert cache_begin(mut c, "inactive", 4_000_000_000, 1) is .Hit(.Err(_))
+    assert cache_begin(mut c, "inactive", 5_000_000_000, 1) is .Call
+    c.in_flight = 0
+    // Past `cache_entries`, the one stored first goes.
+    cache_end(mut c, config, "third", .Ok(mcpx.Principal {}), 0, 0)
+    assert !c.entries.contains(key)
+    assert c.entries.contains("inactive") && c.entries.contains("third")
+}

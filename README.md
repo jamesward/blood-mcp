@@ -208,16 +208,18 @@ On 2026-07-28:
 | `sessions` | `SessionLimits {}` | How many 2025-11-25 sessions there may be, what each holds, and how long they and their streams last (below). |
 | `trusted_proxies` | `0` | How many proxies in front of the server append to `X-Forwarded-For`. The client's IP address is the entry this many from the end, and tells anonymous clients apart (see [Who the client is](#who-the-client-is)). `0` ignores the header, which a client could otherwise write to pass as anyone. Behind Heroku's router, `1`. |
 | `max_streams_per_client` | `64` | `events/stream` and `subscriptions/listen` streams one identified client holds open at once. Past it, a stream request gets `-32025` (`ResourceExhausted`, limit `streamsPerClient`). |
+| `max_queued_jobs` | `1024` | Handlers that may wait for a free runner, beyond the `workers` running. Past it, a request that needs one (a 2025-11-25 `tools/call`, `prompts/get` or `resources/read`, a 2026-07-28 one, an `events/stream`) gets `503` with `Retry-After: 1`, and nothing of it is kept. |
 
 `sessions` bounds the memory that clients can make the server hold. `0` turns a limit off.
 
 | `SessionLimits` field | Default | Meaning |
 |---|---|---|
-| `max_sessions` | `1000` | Sessions open at once. An `initialize` past it ends the session unused longest, preferring one with no open stream and no running request. An `initialize` that fails starts no session. |
+| `max_sessions` | `1000` | Sessions open at once. An `initialize` past it ends the session its own client (see [Who the client is](#who-the-client-is)) used least recently, preferring one with no open stream and no running request. When that client holds none, it gets `503` with `Retry-After: 1`, and no other client's session ends. Clients nothing identifies all share one key, so they still push out each other's sessions. An `initialize` that fails starts no session. |
 | `idle_ms` | `1800000` | How long a session lasts with no request, no open stream and no running request. |
 | `max_session_bytes` | 64 KiB | What one session keeps from its client: its capabilities, `clientInfo.name` and `User-Agent`, the URIs it subscribed to, and the ids of requests it cancelled. An `initialize` or `resources/subscribe` that doesn't fit gets `-32602`; the oldest cancellations are forgotten. |
 | `resume_ms` | `60000` | How long a request's stream waits for a `Last-Event-ID` resume once its connection has ended. Then it's dropped, and a resume gets `404`. |
 | `max_backlog_bytes` | 16 MiB | The messages kept for resumes, across all sessions' streams. A stream whose next message doesn't fit still gets its messages while connected, but keeps none: it can't be resumed. |
+| `max_streams` | `32` | Streams one session holds at once: its requests' SSE streams, those waiting for a resume included, and its standalone `GET` streams. Past it, a request that would open one gets `429` with `-32025` (`ResourceExhausted`, limit `streamsPerSession`). |
 
 ```blood
 let config = mcpx.HttpConfig { sessions: mcpx.SessionLimits { max_sessions: 200, idle_ms: 600_000 } }
@@ -713,10 +715,17 @@ request needs a bearer token. Provide an `mcpx.TokenVerifier`:
   `azp`) feed the principal.
 - `mcpx.TokenVerifier.Introspection(config)` asks the authorization server about each token
   (RFC 7662), authenticating with `config.client_id` and `client_secret`. A token is accepted
-  only when the answer's `active` is `true` and its `exp` hasn't passed. Each request costs a
-  round trip; nothing is cached.
+  only when the answer's `active` is `true` and its `exp` hasn't passed. Answers are kept by
+  the SHA-256 of their token (never the token): an active one for `config.cache_ms` (60 s) at
+  most and never past its `exp`, a refusal for 5 s, up to `config.cache_entries` (10,000)
+  answers, dropping the one stored first. At most `config.max_concurrent` (4) calls run at
+  once; past it, a token nothing is kept for gets `503` at once instead of holding a worker.
 - `mcpx.TokenVerifier.Static(tokens)` accepts a fixed list of tokens, each with its
   `mcpx.Principal`.
+
+A request to the endpoint without `Authorization: Bearer <token>`, or from a host
+`allowed_hosts` doesn't list, is answered before its body is read. The token itself is
+checked once the body has come, on a worker, since a verifier may block.
 
 `Jwt` with `jose.KeySet.Remote`, and `Introspection`, reach the authorization server over
 HTTPS, so they need a `tls.Tls` layer, such as `tls.Unaudited`, provided once at `main` around
@@ -887,7 +896,7 @@ room for others, and its other limits are `SessionLimits`' defaults.
     `Last-Event-ID`. A message sent while no client is connected, on a stream that has no room
     left to keep it, is lost.
   - A session that never sends `DELETE` lasts until it's idle for `idle_ms`, or until
-    `max_sessions` others push it out. Expired sessions and streams are found once a second.
+    `max_sessions` others of its client push it out. Expired sessions and streams are found once a second.
 - **A standalone stream can't be resumed.** It keeps no messages and is dropped when its
   connection closes. A `Last-Event-ID` naming it gets `404`, and what was sent while no client
   listened is lost.
@@ -957,6 +966,7 @@ blood check && blood lint
 | `client_events_tests.blood` | The Events client against this server |
 | `events_interop_tests.blood` | AI SDK, TanStack AI, Mastra and the Python SDK's Events client, over webhooks (Docker) |
 | `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by resetting or closing the connection, keep-alive comments and the switch of a slow JSON answer to SSE, idle keep-alive connections that hold no worker, `max_connections`, `max_sessions` and `resume_ms` over HTTP, mounting in a site's routes (shared `GET /`, `Accept` ranking, the site's `check_head`, a clashing `POST`) |
+| `adversarial_server_tests.blood` | The server under hostile clients: `max_queued_jobs`, a 2026-07-28 job dropped when its client left, `max_streams`, the bearer check before the body, `max_sessions` per client, the introspection cache |
 | `sessions_tests.blood` | Session limits on a test clock: `max_sessions`, idle expiry, `max_session_bytes`, responses kept only while awaited, what `close` forgets, `resume_ms`, `max_backlog_bytes`, standalone streams keeping nothing |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |
