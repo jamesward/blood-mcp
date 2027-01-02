@@ -208,16 +208,18 @@ On 2026-07-28:
 | `sessions` | `SessionLimits {}` | How many 2025-11-25 sessions there may be, what each holds, and how long they and their streams last (below). |
 | `trusted_proxies` | `0` | How many proxies in front of the server append to `X-Forwarded-For`. The client's IP address is the entry this many from the end, and tells anonymous clients apart (see [Who the client is](#who-the-client-is)). `0` ignores the header, which a client could otherwise write to pass as anyone. Behind Heroku's router, `1`. |
 | `max_streams_per_client` | `64` | `events/stream` and `subscriptions/listen` streams one identified client holds open at once. Past it, a stream request gets `-32025` (`ResourceExhausted`, limit `streamsPerClient`). |
+| `max_queued_jobs` | `1024` | Handlers that may wait for a free runner, beyond the `workers` running. Past it, a request that needs one (a 2025-11-25 `tools/call`, `prompts/get` or `resources/read`, a 2026-07-28 one, an `events/stream`) gets `503` with `Retry-After: 1`, and nothing of it is kept. |
 
 `sessions` bounds the memory that clients can make the server hold. `0` turns a limit off.
 
 | `SessionLimits` field | Default | Meaning |
 |---|---|---|
-| `max_sessions` | `1000` | Sessions open at once. An `initialize` past it ends the session unused longest, preferring one with no open stream and no running request. An `initialize` that fails starts no session. |
+| `max_sessions` | `1000` | Sessions open at once. An `initialize` past it ends the session its own client (see [Who the client is](#who-the-client-is)) used least recently, preferring one with no open stream and no running request. When that client holds none, it gets `503` with `Retry-After: 1`, and no other client's session ends. Clients nothing identifies all share one key, so they still push out each other's sessions. An `initialize` that fails starts no session. |
 | `idle_ms` | `1800000` | How long a session lasts with no request, no open stream and no running request. |
 | `max_session_bytes` | 64 KiB | What one session keeps from its client: its capabilities, `clientInfo.name` and `User-Agent`, the URIs it subscribed to, and the ids of requests it cancelled. An `initialize` or `resources/subscribe` that doesn't fit gets `-32602`; the oldest cancellations are forgotten. |
 | `resume_ms` | `60000` | How long a request's stream waits for a `Last-Event-ID` resume once its connection has ended. Then it's dropped, and a resume gets `404`. |
 | `max_backlog_bytes` | 16 MiB | The messages kept for resumes, across all sessions' streams. A stream whose next message doesn't fit still gets its messages while connected, but keeps none: it can't be resumed. |
+| `max_streams` | `32` | Streams one session holds at once: its requests' SSE streams, those waiting for a resume included, and its standalone `GET` streams. Past it, a request that would open one gets `429` with `-32025` (`ResourceExhausted`, limit `streamsPerSession`). |
 
 ```blood
 let config = mcpx.HttpConfig { sessions: mcpx.SessionLimits { max_sessions: 200, idle_ms: 600_000 } }
@@ -439,7 +441,10 @@ choices), and `Option`s of these (optional).
 Because the handler runs again on each round, anything it did before asking happens again.
 `mcpx.ask_all(ctx, requests, state)` asks for several inputs at once and sets the
 `requestState` the client carries to the next round, readable there as `ctx.request_state`.
-The server signs it with a per-process key, so a client can't forge it. A request for input
+The server signs it with a per-process key, together with the caller's principal, the method,
+the tool or prompt name or resource URI, and the time it was issued. A retry with a state that
+was forged, issued for another caller or request, or issued more than
+`Server.request_state_ttl_ms` ago (default 10 minutes) fails `-32602`. A request for input
 the client didn't declare a capability for fails `-32021`.
 
 ## Tasks
@@ -471,6 +476,14 @@ priv layer ReportTools: mcpx.Tools needs { std.sys.Clock } {
 - A finished task stays readable for `task_ttl_ms` (default 10 minutes), and `tasks/get`
   suggests polling every `task_poll_ms` (default 500).
 - A `required` tool fails `-32021` for a client without the extension.
+- The server holds at most `max_tasks` tasks (default 10,000) and `max_tasks_per_client` per
+  identified client (default 100, see [Who the client is](#who-the-client-is)), counting
+  finished ones until they expire. Past either, the call fails `-32603` with the limit in
+  `data` (`{"limit":"tasksPerClient","max":100}`). Clients nothing identifies share one key,
+  which only `max_tasks` bounds.
+- A task created by an authenticated caller is bound to that principal: `tasks/get`,
+  `tasks/update` and `tasks/cancel` from anyone else fail `-32602` as for an unknown task.
+  Without authentication, anyone who has a task's id (128 random bits) can reach it.
 - A tool named in `deferred_task_tools` doesn't start as a task. It can gather input through
   multi-round requests first, then call `mcpx.start_task(ctx)` to answer with the task and
   continue in it.
@@ -637,6 +650,9 @@ let config = mcpx.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
   `suspend_min_attempts` (100) POSTs in `suspend_window_ms` (an hour) is suspended; one POST
   probes it every `probe_after_ms`, and a refresh resumes it. A subscription the check function
   ends gets a `terminated` envelope.
+- **Fairness.** The workers take turns between clients, so one client's backlog doesn't starve
+  the others, and at most `max_in_flight_per_host` (1) POSTs go to one host (host and port) at
+  once, so a slow endpoint holds up one worker while other hosts' deliveries go out.
 - **Limits.** `max_subscriptions` (10,000) in all, `max_per_url` (100) per client and URL, and
   `max_per_client` (1,000) per identified client, past which `events/subscribe` is
   `ResourceExhausted` (`-32025`). The client is the caller's principal, else its IP address
@@ -687,7 +703,9 @@ c.follow_events("clock.tick", std.json.Value.Null, mcpx.FollowOptions {}, { sig 
 push first, until the callback answers `false`. It reconnects a dropped push stream from its
 last cursor after a random jitter, treats a stream with no message for three heartbeats as
 dropped, drops repeated event ids, and fails with the server's error when the subscription is
-terminated. `FollowOptions.delivery` forces a mode and `cursor` resumes. The protocol's own
+terminated. `FollowOptions.delivery` forces a mode and `cursor` resumes. Polls wait the
+server's `nextPollMs`, at least `poll_floor_ms` (default 1 000) and at most `poll_ceiling_ms`
+(default 60 000). The protocol's own
 requests are `list_events`, `poll_events`, `stream_events`, `subscribe_webhook` and
 `unsubscribe_webhook`. A webhook receiver checks each delivery with
 `mcp.events.verify_webhook(secret, mcp.events.WebhookHeaders { id, timestamp, signature }, body, now_s)`
@@ -711,10 +729,17 @@ request needs a bearer token. Provide an `mcpx.TokenVerifier`:
   `azp`) feed the principal.
 - `mcpx.TokenVerifier.Introspection(config)` asks the authorization server about each token
   (RFC 7662), authenticating with `config.client_id` and `client_secret`. A token is accepted
-  only when the answer's `active` is `true` and its `exp` hasn't passed. Each request costs a
-  round trip; nothing is cached.
+  only when the answer's `active` is `true` and its `exp` hasn't passed. Answers are kept by
+  the SHA-256 of their token (never the token): an active one for `config.cache_ms` (60 s) at
+  most and never past its `exp`, a refusal for 5 s, up to `config.cache_entries` (10,000)
+  answers, dropping the one stored first. At most `config.max_concurrent` (4) calls run at
+  once; past it, a token nothing is kept for gets `503` at once instead of holding a worker.
 - `mcpx.TokenVerifier.Static(tokens)` accepts a fixed list of tokens, each with its
   `mcpx.Principal`.
+
+A request to the endpoint without `Authorization: Bearer <token>`, or from a host
+`allowed_hosts` doesn't list, is answered before its body is read. The token itself is
+checked once the body has come, on a worker, since a verifier may block.
 
 `Jwt` with `jose.KeySet.Remote`, and `Introspection`, reach the authorization server over
 HTTPS, so they need a `tls.Tls` layer, such as `tls.Unaudited`, provided once at `main` around
@@ -744,9 +769,21 @@ mcpx.serve_http_auth(server, mcpx.HttpConfig {}, auth, listener)
 Set `ClientConfig.oauth` and the client authorizes when a server answers `401`:
 
 - It reads the server's Protected Resource Metadata (from the challenge's
-  `resource_metadata`, else its well-known URLs), checks its `resource` names the server, and
+  `resource_metadata`, else its well-known URLs) and checks its `resource` names the server:
+  the server's URL itself, or its origin or a parent path only when the metadata was served at
+  that resource's own well-known URL (as Cloudflare's workers-oauth-provider does). It then
   reads the authorization server's metadata, whose `issuer` must match exactly. A server
   without metadata is treated as a 2025-03-26 one.
+- `authorization_servers` lists the issuers the client trusts. When it isn't empty, the
+  authorization server the MCP server names must be one of them, at the first discovery and
+  when the server moves. A `client_secret` (pre-registered, or for `client_credentials`) is
+  sent only to a listed issuer, so it must name the issuer; otherwise the client fails
+  `ClientError.Auth` before sending anything. `"*"` trusts any issuer, for tests only.
+- Every OAuth URL (the metadata, the issuer, and the authorization, token and registration
+  endpoints) must be `https`, or `http` on `localhost`, `127.0.0.1` or `[::1]`. OAuth requests
+  don't reach private, loopback or link-local addresses unless the MCP server's own URL is
+  local (`localhost` or a non-global IP address, for development) or the issuer is listed by
+  name in `authorization_servers`. They read at most 1 MiB of each response.
 - It identifies itself with `client_id` and `client_secret` when given, else its
   `client_metadata_url` (a Client ID Metadata Document) where the authorization server
   supports them, else by Dynamic Client Registration.
@@ -837,8 +874,14 @@ such as `tls.Unaudited`, provided once at `main`).
   and `read_directory(uri)`. Loading reads only the `SKILL.md`, and reading checks each file's
   size and digest against the entry, and a `SKILL.md`'s frontmatter too. A mismatch, or a file
   the entry doesn't list, fails `ClientError.Verification`, and the content must not be used.
+- **Timeouts:** `ClientConfig.timeout_ms` (default 60 000) bounds each whole exchange, a
+  request, discovery, resuming a 2025-11-25 stream or an OAuth exchange, however the server
+  keeps it going; past it the call fails `Transport`. The session's standalone stream and
+  `events/stream` are long-lived and have no such bound. A 2025-11-25 stream's `retry` is
+  honored up to 30 s.
 - **Failures:** `mcpx.ClientError` is `Transport`, `Rpc { code, message, data }`, `Protocol`,
-  `Verification`, `Auth`, or `Unauthorized` (a refusal authorizing didn't fix).
+  `Verification`, `Auth`, or `Unauthorized` (a refusal authorizing didn't fix). A peer's body
+  quoted in an error is cut to 512 bytes.
 
 ## stdio
 
@@ -867,7 +910,7 @@ room for others, and its other limits are `SessionLimits`' defaults.
     `Last-Event-ID`. A message sent while no client is connected, on a stream that has no room
     left to keep it, is lost.
   - A session that never sends `DELETE` lasts until it's idle for `idle_ms`, or until
-    `max_sessions` others push it out. Expired sessions and streams are found once a second.
+    `max_sessions` others of its client push it out. Expired sessions and streams are found once a second.
 - **A standalone stream can't be resumed.** It keeps no messages and is dropped when its
   connection closes. A `Last-Event-ID` naming it gets `404`, and what was sent while no client
   listened is lost.
@@ -937,6 +980,7 @@ blood check && blood lint
 | `client_events_tests.blood` | The Events client against this server |
 | `events_interop_tests.blood` | AI SDK, TanStack AI, Mastra and the Python SDK's Events client, over webhooks (Docker) |
 | `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by resetting or closing the connection, keep-alive comments and the switch of a slow JSON answer to SSE, idle keep-alive connections that hold no worker, `max_connections`, `max_sessions` and `resume_ms` over HTTP, mounting in a site's routes (shared `GET /`, `Accept` ranking, the site's `check_head`, a clashing `POST`) |
+| `adversarial_server_tests.blood` | The server under hostile clients: `max_queued_jobs`, a 2026-07-28 job dropped when its client left, `max_streams`, the bearer check before the body, `max_sessions` per client, the introspection cache |
 | `sessions_tests.blood` | Session limits on a test clock: `max_sessions`, idle expiry, `max_session_bytes`, responses kept only while awaited, what `close` forgets, `resume_ms`, `max_backlog_bytes`, standalone streams keeping nothing |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |

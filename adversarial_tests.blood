@@ -1,0 +1,37 @@
+namespace mcpx
+
+// Regression tests for the 2027-01 adversarial review.
+
+test "adversarial: a multibyte character at a slice boundary of the Authorization header is refused, not trapped" {
+    provide { std.sys.Host, mcpx.TokenVerifier.Static([]) } {
+        // `é` is bytes 6-7 of the value, so a byte slice at 7 would split it.
+        let r = try mcpx.authorize(mcpx.AuthConfig { resource: "http://localhost/mcp", authorization_servers: ["https://auth.example.com"] }, "Bearerétoken")
+        assert r.is_err()
+    }
+}
+
+test "adversarial: an Accept q value with a multibyte character is malformed, not a trap" {
+    assert !mcpx.prefers_stream("text/event-stream;q=0.abé", .Mcp)
+    assert !mcpx.prefers_stream("text/event-stream;q=0é", .Mcp)
+    assert mcpx.prefers_stream("text/event-stream;q=0.5", .Mcp)
+}
+
+test "adversarial: pre_verified prefixes end at a URL boundary" {
+    let config = mcpx.WebhookConfig { pre_verified: ["https://hooks.example.com", "https://other.example.com/x/"] }
+    assert mcpx.pre_verified(config, "https://hooks.example.com")
+    assert mcpx.pre_verified(config, "https://hooks.example.com/a")
+    assert mcpx.pre_verified(config, "https://hooks.example.com?a=1")
+    assert !mcpx.pre_verified(config, "https://hooks.example.com.attacker.net/a")
+    assert !mcpx.pre_verified(config, "https://hooks.example.com:444/a")
+    assert mcpx.pre_verified(config, "https://other.example.com/x/y")
+    assert !mcpx.pre_verified(config, "https://other.example.com/xy")
+    assert !mcpx.pre_verified(config, "https://hooks.example.comé/a")
+}
+
+test "adversarial: a skill file with a trailing dot segment or a backslash is refused" {
+    let ok = "{\"uri\":\"skill://a/SKILL.md\",\"frontmatter\":{\"name\":\"a\",\"description\":\"d\"},\"resources\":[{\"uri\":\"skill://a/SKILL.md\",\"digest\":\"sha256:${"0".repeat(64)}\",\"size\":1},{\"uri\":\"skill://a/refs/x.md\",\"digest\":\"sha256:${"0".repeat(64)}\",\"size\":1}]}"
+    assert (try mcpx.skill_entry_of(std.json.Value.parse(ok)?)).is_ok()
+    for bad in ["skill://a/refs/..", "skill://a/refs/.", "skill://a/refs\\\\..\\\\x"] {
+        assert (try mcpx.skill_entry_of(std.json.Value.parse(ok.replace("skill://a/refs/x.md", bad))?)).is_err()
+    }
+}

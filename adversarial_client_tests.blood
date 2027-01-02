@@ -1,0 +1,213 @@
+namespace mcpx
+
+/// A fake MCP server and authorization server on one port, until cancelled. `mode` picks what
+/// it answers: `"oauth"` a server that wants a token from the authorization server at its own
+/// origin, `"trickle"` an SSE stream of comments that never ends, `"quote"` a long non-JSON
+/// body, `"huge"` a 2 MiB JSON body. `conns` counts connections, `tokens` token requests.
+priv fn serve_fake(listener: std.os.Fd, mode: str, port: u16, conns: std.sync.Atomic<u64>, tokens: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock } {
+    let origin = "http://127.0.0.1:${port}"
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let r = try std.sys.Net.accept_nonblocking(listener)
+        match move r {
+            .Ok(conn) => {
+                let _ = conns.fetch_add(1, .SeqCst)
+                let buf = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(conn, mut buf, 65536)
+                let req = std.text.from_utf8_lossy(buf.view_of())
+                if mode == "trickle" {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    let _ = try std.sys.Net.send(conn, std.bytes.of_str(head).view_of())
+                    loop {
+                        if std.tasks.scope_cancelled() { break }
+                        let sent = try std.sys.Net.send(conn, std.bytes.of_str(": still here\n\n").view_of())
+                        if sent.is_err() { break }
+                        std.sys.Clock.sleep(std.time.millis(50))
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                    continue
+                }
+                let (status, extra, body) = if mode == "quote" {
+                    let long = "x"
+                    for _ in 0..4000 { long.push("é") }
+                    (200u16, "", long)
+                } else if mode == "huge" {
+                    let long = "\""
+                    for _ in 0..(2 * 1024 * 1024) { long.push("a") }
+                    long.push("\"")
+                    (200u16, "", long)
+                } else if req.starts_with("GET /.well-known/oauth-protected-resource") {
+                    (200u16, "", "{\"resource\":\"${origin}/mcp\",\"authorization_servers\":[\"${origin}\"]}")
+                } else if req.starts_with("GET /.well-known/oauth-authorization-server") {
+                    (200u16, "", "{\"issuer\":\"${origin}\",\"token_endpoint\":\"${origin}/token\",\"grant_types_supported\":[\"client_credentials\"]}")
+                } else if req.starts_with("POST /token") {
+                    let _ = tokens.fetch_add(1, .SeqCst)
+                    (200u16, "", "{\"access_token\":\"tok\",\"token_type\":\"Bearer\",\"expires_in\":3600}")
+                } else if req.starts_with("POST /mcp") && req.contains("Authorization: Bearer tok") {
+                    (200u16, "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{}}}")
+                } else if req.starts_with("POST /mcp") {
+                    (401u16, "WWW-Authenticate: Bearer realm=\"mcp\"\r\n", "")
+                } else {
+                    (404u16, "", "")
+                }
+                let reply = "HTTP/1.1 ${status} X\r\nContent-Type: application/json\r\n${extra}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+                let _ = try std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(5)),
+        }
+    }
+}
+
+/// Runs `body` with the fake server in `mode` on a local port: the port, the connections it
+/// took, and the token requests it answered.
+@inline
+priv fn with_fake<R>(mode: str, body: u16 -> R) -> (R, u64, u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let conns = std.sync.Atomic.new<u64>(0)
+    let tokens = std.sync.Atomic.new<u64>(0)
+    let out = scope {
+        let server = fork { serve_fake(listener, mode, port, conns, tokens) }
+        defer std.tasks.Task.cancel(move server)
+        body(port)
+    }
+    (out, conns.load(.SeqCst), tokens.load(.SeqCst))
+}
+
+priv fn connect_fake(port: u16, oauth: Option<mcpx.OAuthConfig>, timeout_ms: u64) -> mcpx.Client needs { mcpx.ClientIo } fails { mcpx.ClientError } {
+    mcpx.Client.connect(mcpx.ClientConfig { url: "http://127.0.0.1:${port}/mcp", oauth: oauth.clone(), timeout_ms })?
+}
+
+test "adversarial client: a client secret goes only to a listed authorization server" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let secret = mcpx.OAuthConfig { client_id: "c1", client_secret: "s3cret", client_credentials: true }
+        // Nothing listed: the MCP server's choice of authorization server isn't trusted with it.
+        let (refused, _, asked) = with_fake("oauth") { port =>
+            provide { mcpx.InputHandler.None, http.TlsNone, http.DnsLookup } { try connect_fake(port, .Some(secret.clone()), 5_000) }
+        }?
+        assert refused is .Err(mcpx.ClientError.Auth { detail }) && detail.contains("authorization_servers")
+        assert asked == 0
+        // Another issuer listed: refused too, with or without a secret.
+        let elsewhere = mcpx.OAuthConfig { authorization_servers: ["https://auth.example.com"], ..secret.clone() }
+        let (other, _, asked) = with_fake("oauth") { port =>
+            provide { mcpx.InputHandler.None, http.TlsNone, http.DnsLookup } { try connect_fake(port, .Some(elsewhere.clone()), 5_000) }
+        }?
+        assert other is .Err(mcpx.ClientError.Auth { detail }) && detail.contains("isn't in OAuthConfig.authorization_servers")
+        assert asked == 0
+        // The issuer listed (a trailing slash aside): the client gets its token.
+        let (ok, _, asked) = with_fake("oauth") { port =>
+            let listed = mcpx.OAuthConfig { authorization_servers: ["http://127.0.0.1:${port}/"], ..secret.clone() }
+            provide { mcpx.InputHandler.None, http.TlsNone, http.DnsLookup } { try connect_fake(port, .Some(listed), 5_000) }
+        }?
+        assert ok is .Ok(c) && c.is_modern()
+        assert asked == 1
+    }
+}
+
+test "adversarial client: issuer trust rules" {
+    let none = mcpx.OAuthConfig {}
+    assert (try check_issuer(none, "https://evil.example")).is_ok()
+    assert (try check_issuer(mcpx.OAuthConfig { client_id: "c", client_secret: "s" }, "https://as.example")) is .Err(mcpx.ClientError.Auth { .. })
+    assert (try check_issuer(mcpx.OAuthConfig { client_credentials: true }, "https://as.example")) is .Err(mcpx.ClientError.Auth { .. })
+    let listed = mcpx.OAuthConfig { client_secret: "s", authorization_servers: ["https://as.example/"] }
+    assert (try check_issuer(listed, "https://as.example")).is_ok()
+    assert (try check_issuer(listed, "https://as.example.evil")) is .Err(mcpx.ClientError.Auth { .. })
+    let any = mcpx.OAuthConfig { client_secret: "s", authorization_servers: ["*"] }
+    assert (try check_issuer(any, "https://whatever.example")).is_ok()
+    // `*` trusts the issuer, but not with private addresses.
+    assert !issuer_net("https://mcp.example.com/mcp", any, "https://10.0.0.5", 1_000).allow_private
+    assert issuer_net("https://mcp.example.com/mcp", mcpx.OAuthConfig { authorization_servers: ["https://10.0.0.5"] }, "https://10.0.0.5", 1_000).allow_private
+    assert !issuer_net("https://mcp.example.com/mcp", none, "https://10.0.0.5", 1_000).allow_private
+    assert !prm_net("https://mcp.example.com/mcp", 1_000).allow_private
+    // A local MCP server is local development: its metadata and authorization server may be too.
+    for local in ["http://localhost:3000/mcp", "http://127.0.0.1:3000/mcp", "http://[::1]:3000/mcp", "http://10.1.2.3/mcp", "http://192.168.1.9:8080/mcp"] {
+        assert prm_net(local, 1_000).allow_private
+        assert issuer_net(local, none, "http://127.0.0.1:9000", 1_000).allow_private
+    }
+}
+
+test "adversarial client: OAuth URLs must be https, or http on a loopback host" {
+    for ok in ["https://as.example.com", "https://as.example.com/token", "http://localhost:3000/token", "http://127.0.0.1/t", "http://[::1]:9/t"] {
+        assert oauth_url_allowed(ok)
+    }
+    for bad in ["http://as.example.com/token", "http://10.0.0.1/token", "http://169.254.169.254/latest", "ftp://as.example.com", "as.example.com/token", "", "http://localhost.evil.com/t"] {
+        assert !oauth_url_allowed(bad)
+    }
+    let meta = mcpx.AsMetadata { issuer: "https://as.example.com", authorization_endpoint: "https://as.example.com/a", token_endpoint: "http://attacker.example/token" }
+    assert (try require_endpoints(meta)) is .Err(mcpx.ClientError.Auth { detail }) && detail.contains("token endpoint")
+    let registration = mcpx.AsMetadata { issuer: "https://as.example.com", registration_endpoint: "http://attacker.example/register" }
+    assert (try require_endpoints(registration)).is_err()
+    assert (try require_endpoints(mcpx.AsMetadata { issuer: "https://as.example.com", token_endpoint: "https://as.example.com/t" })).is_ok()
+    // A remote http issuer is refused before its metadata is fetched.
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.InputHandler.None, http.TlsNone, http.DnsLookup } {
+        assert (try mcpx.as_metadata("http://as.example.com")) is .Err(mcpx.ClientError.Auth { detail }) && detail.contains("https")
+    }
+}
+
+test "adversarial client: OAuth exchanges refuse private addresses unless allowed, and cap bodies" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (refused, conns, _) = with_fake("oauth") { port =>
+            provide { http.TlsNone, http.DnsLookup } { try oauth_exchange(OAuthNet {}, http.ClientRequest.get("http://127.0.0.1:${port}/.well-known/oauth-authorization-server")) }
+        }?
+        assert refused.is_err()
+        assert conns == 0
+        let (allowed, _, _) = with_fake("oauth") { port =>
+            provide { http.TlsNone, http.DnsLookup } { try oauth_exchange(OAuthNet { allow_private: true }, http.ClientRequest.get("http://127.0.0.1:${port}/.well-known/oauth-authorization-server")) }
+        }?
+        assert allowed is .Ok((200, _, _))
+        let (huge, _, _) = with_fake("huge") { port =>
+            provide { http.TlsNone, http.DnsLookup } { try oauth_exchange(OAuthNet { allow_private: true }, http.ClientRequest.get("http://127.0.0.1:${port}/token")) }
+        }?
+        assert huge.is_err()
+    }
+}
+
+test "adversarial client: metadata at another URL can't claim the origin or a parent path" {
+    let url = "https://mcp.example.com/tenant/mcp"
+    // Served under /evil/, or at the server's own well-known URL, the origin isn't the server.
+    assert !resource_matches("https://mcp.example.com", url, "https://mcp.example.com/evil/.well-known/oauth-protected-resource")
+    assert !resource_matches("https://mcp.example.com", url, "https://mcp.example.com/.well-known/oauth-protected-resource/tenant/mcp")
+    assert !resource_matches("https://mcp.example.com/tenant", url, "https://mcp.example.com/.well-known/oauth-protected-resource")
+    assert !resource_matches("https://mcp.example.com/tenant", url, "https://mcp.example.com/tenant/.well-known/oauth-protected-resource")
+    // Each parent from its own well-known URL.
+    assert resource_matches("https://mcp.example.com", url, "https://mcp.example.com/.well-known/oauth-protected-resource")
+    assert resource_matches("https://mcp.example.com/tenant", url, "https://mcp.example.com/.well-known/oauth-protected-resource/tenant")
+}
+
+@timeout(ms: 30000)
+test "adversarial client: a server that keeps a response going past timeout_ms fails the call" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let started = std.time.Timer.start()
+        let (got, _, _) = with_fake("trickle") { port =>
+            provide { mcpx.InputHandler.None, http.TlsNone, http.DnsLookup } { try connect_fake(port, .None, 500) }
+        }?
+        assert got is .Err(mcpx.ClientError.Transport { .. })
+        assert started.elapsed_ms() < 10_000
+    }
+}
+
+test "adversarial client: a peer's body is quoted in errors cut short at a character boundary" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (got, _, _) = with_fake("quote") { port =>
+            provide { mcpx.InputHandler.None, http.TlsNone, http.DnsLookup } { try connect_fake(port, .None, 5_000) }
+        }?
+        assert got is .Err(mcpx.ClientError.Protocol { detail }) && detail.len() < 700 && detail.ends_with("...")
+    }
+    let s = "x"
+    for _ in 0..400 { s.push("é") }
+    let cut = clip(s)
+    assert cut.len() <= MAX_QUOTED + 3 && cut.ends_with("...")
+    assert clip("short") == "short"
+}
+
+test "adversarial client: a server's retry and nextPollMs are capped" {
+    assert honored_retry(86_400_000) == 30_000
+    assert honored_retry(1_500) == 1_500
+    assert poll_wait(86_400_000, mcpx.FollowOptions {}) == 60_000
+    assert poll_wait(10, mcpx.FollowOptions {}) == 1_000
+    assert poll_wait(5_000, mcpx.FollowOptions {}) == 5_000
+    assert poll_wait(5_000, mcpx.FollowOptions { poll_ceiling_ms: 2_000 }) == 2_000
+}

@@ -1,0 +1,223 @@
+namespace mcpx
+
+// Regressions for the adversarial review's findings on requestState, tasks and webhooks.
+
+const STATE_META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":{},\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}}"
+
+/// Answers `method` with `params` for `server`, on a stream whose principal is `principal` (or
+/// none), as client `client` (`""` takes the principal's key).
+priv fn state_call(server: mcpx.Server, principal: str, client: str, method: str, params: str) -> mcpx.ModernReply needs { mcpx.Features } fails { jsonrpc.RpcError } {
+    let msg = mcpx.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":{${params}${STATE_META}}}")?
+    let meta = mcpx.RequestMeta { client: client.clone(), ..mcpx.request_meta(msg)? }
+    let stream = mcpx.Sessions.open_stream("", .Detached)
+    if !principal.is_empty() { mcpx.Sessions.set_principal("", stream, principal) }
+    let reply = mcpx.handle_modern(server, stream, msg, meta)
+    let task = mcpx.Sessions.stream_task(stream)
+    mcpx.Sessions.drop_stream(stream)
+    if reply.status == 0 { return mcpx.ModernReply { status: 0, body: task } }
+    reply
+}
+
+/// The `requestState` the first round of tool `name` issues to `principal`.
+priv fn issued_state(server: mcpx.Server, principal: str, name: str) -> str needs { mcpx.Features } fails { jsonrpc.RpcError, std.json.Bad, NotFound } {
+    let r = state_call(server, principal, "", "tools/call", "\"name\":${std.json.encode(name)},")?
+    std.json.Value.parse(r.body)?.get("result")?.get("requestState")?.as_str() ?? ""
+}
+
+/// The retry of tool `name` with `state` and an accepted confirmation.
+priv fn retried(server: mcpx.Server, principal: str, name: str, state: str) -> mcpx.ModernReply needs { mcpx.Features } fails { jsonrpc.RpcError } {
+    state_call(server, principal, "", "tools/call", "\"name\":${std.json.encode(name)},\"inputResponses\":{\"confirm\":{\"action\":\"accept\",\"content\":{\"ok\":true}}},\"requestState\":${std.json.encode(state)},")?
+}
+
+const ADA: str = "{\"subject\":\"ada\",\"issuer\":\"https://as.example\",\"clientId\":\"app\"}"
+const EVE: str = "{\"subject\":\"eve\",\"issuer\":\"https://as.example\",\"clientId\":\"app\"}"
+
+test "adversarial: requestState verifies only for its caller, method and target, within its TTL" {
+    let key = [3u8; 32]
+    let scope = mcpx.StateScope { principal: mcpx.principal_identity(ADA), method: "tools/call", target: "a" }
+    let signed = mcpx.sign_state(key, scope, "s", 5_000)
+    assert mcpx.verify_state(key, scope, signed, 5_000, 1_000) == .Some("s")
+    assert mcpx.verify_state(key, mcpx.StateScope { principal: mcpx.principal_identity(EVE), ..scope.clone() }, signed, 5_000, 1_000) == .None
+    assert mcpx.verify_state(key, mcpx.StateScope { principal: "", ..scope.clone() }, signed, 5_000, 1_000) == .None
+    assert mcpx.verify_state(key, mcpx.StateScope { method: "prompts/get", ..scope.clone() }, signed, 5_000, 1_000) == .None
+    assert mcpx.verify_state(key, mcpx.StateScope { target: "b", ..scope.clone() }, signed, 5_000, 1_000) == .None
+    // Expired, or issued later than now (a changed time breaks the MAC as well).
+    assert mcpx.verify_state(key, scope, signed, 6_001, 1_000) == .None
+    assert mcpx.verify_state(key, scope, signed, 6_001, 0) == .Some("s")
+    assert mcpx.verify_state(key, scope, signed, 4_999, 1_000) == .None
+    assert mcpx.verify_state(key, scope, signed.replace(".5000.", ".5500."), 5_600, 1_000) == .None
+    // A refreshed token (new scopes, expiry) is still the same caller.
+    assert mcpx.principal_identity(ADA) == mcpx.principal_identity("{\"subject\":\"ada\",\"issuer\":\"https://as.example\",\"clientId\":\"app\",\"scopes\":[\"x\"],\"expiresAt\":9}")
+    assert mcpx.principal_identity("") == ""
+    // Fields can't be shifted from one into another.
+    let a = mcpx.sign_state(key, mcpx.StateScope { method: "ab", target: "c" }, "s", 1)
+    assert mcpx.verify_state(key, mcpx.StateScope { method: "a", target: "bc" }, a, 1, 0) == .None
+}
+
+test "adversarial: a requestState can't be replayed to another tool, another principal, or after its TTL" {
+    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        let server = mcpx.conformance.server()
+        let state = issued_state(server, ADA, "test_input_required_result_request_state")?
+        assert !state.is_empty()
+        assert retried(server, ADA, "test_input_required_result_request_state", state)?.body.contains("state-ok (accept)")
+        // Another tool that trusts its state.
+        assert retried(server, ADA, "test_input_required_result_tampered_state", state)?.body.contains("\"code\":-32602")
+        // Another principal, or none.
+        assert retried(server, EVE, "test_input_required_result_request_state", state)?.body.contains("\"code\":-32602")
+        assert retried(server, "", "test_input_required_result_request_state", state)?.body.contains("\"code\":-32602")
+        // Too old.
+        let short = mcpx.Server { request_state_ttl_ms: 20, ..server.clone() }
+        let old = issued_state(short, ADA, "test_input_required_result_request_state")?
+        std.sys.Clock.sleep(std.time.millis(60))
+        assert retried(short, ADA, "test_input_required_result_request_state", old)?.body.contains("\"code\":-32602")
+    }
+}
+
+/// Starts a `slow_compute` task for `client`: its id, or the error response.
+priv fn start_slow(server: mcpx.Server, principal: str, client: str) -> mcpx.ModernReply needs { mcpx.Features } fails { jsonrpc.RpcError } {
+    state_call(server, principal, client, "tools/call", "\"name\":\"slow_compute\",\"arguments\":{\"seconds\":0},")?
+}
+
+test "adversarial: tasks are capped in total and per client, counting only unexpired ones" {
+    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        let server = mcpx.Server { max_tasks: 4, max_tasks_per_client: 2, ..mcpx.conformance.server() }
+        assert start_slow(server, "", "ip:203.0.113.1")?.status == 0
+        assert start_slow(server, "", "ip:203.0.113.1")?.status == 0
+        let refused = start_slow(server, "", "ip:203.0.113.1")?
+        assert refused.body.contains("\"code\":-32603")
+        assert refused.body.contains("\"limit\":\"tasksPerClient\",\"max\":2")
+        // Another client has its own allowance, until the server is full.
+        assert start_slow(server, "", "ip:203.0.113.2")?.status == 0
+        // Clients nothing identifies share one key, which only the total bounds.
+        assert start_slow(server, "", mcpx.ANONYMOUS_CLIENT)?.status == 0
+        let full = start_slow(server, "", "ip:203.0.113.3")?
+        assert full.body.contains("\"limit\":\"tasks\",\"max\":4")
+    }
+    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        // Expired tasks don't count.
+        let server = mcpx.Server { max_tasks: 2, max_tasks_per_client: 1, task_ttl_ms: 20, ..mcpx.conformance.server() }
+        assert start_slow(server, "", "ip:203.0.113.1")?.status == 0
+        assert start_slow(server, "", "ip:203.0.113.2")?.status == 0
+        assert start_slow(server, "", "ip:203.0.113.1")?.body.contains("\"limit\":\"tasks\"")
+        std.sys.Clock.sleep(std.time.millis(60))
+        assert start_slow(server, "", "ip:203.0.113.1")?.status == 0
+        assert start_slow(server, "", "ip:203.0.113.2")?.status == 0
+    }
+}
+
+test "adversarial: a task bound to a principal is unknown to other callers" {
+    provide { std.sys.Host, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.None } {
+        let server = mcpx.conformance.server()
+        let started = start_slow(server, ADA, "")?
+        assert started.status == 0
+        let id = std.json.encode(started.body)
+        let own = state_call(server, ADA, "", "tasks/get", "\"taskId\":${id},")?
+        assert own.body.contains("\"status\":\"completed\"")
+        for (who, method) in [(EVE, "tasks/get"), ("", "tasks/get"), (EVE, "tasks/cancel"), (EVE, "tasks/update")] {
+            let params = if method == "tasks/update" { "\"taskId\":${id},\"inputResponses\":{}," } else { "\"taskId\":${id}," }
+            assert state_call(server, who, "", method, params)?.body.contains("\"code\":-32602")
+        }
+        // An unauthenticated task is reachable by its id alone.
+        let open = start_slow(server, "", "")?
+        assert state_call(server, EVE, "", "tasks/get", "\"taskId\":${std.json.encode(open.body)},")?.body.contains("\"status\":\"completed\"")
+    }
+}
+
+test "adversarial: webhook workers take turns between clients, oldest subscription first" {
+    let due: Vec<(str, str, u64)> = [("ip:a", "a1", 5u64), ("ip:a", "a2", 1u64), ("ip:b", "b1", 9u64)]
+    assert mcpx.next_turn(due, "") == .Some("a2")
+    assert mcpx.next_turn(due, "ip:a") == .Some("b1")
+    // After the last client, the turn wraps around to the first.
+    assert mcpx.next_turn(due, "ip:b") == .Some("a2")
+    assert mcpx.next_turn([], "ip:a") == .None
+    assert mcpx.delivery_host("https://Hooks.Example.com/in?x=1") == "hooks.example.com:443"
+    assert mcpx.delivery_host("http://127.0.0.1:8080/a") == "127.0.0.1:8080"
+    assert mcpx.delivery_host("http://127.0.0.1/a") == mcpx.delivery_host("http://127.0.0.1:80/b")
+}
+
+/// Reads a webhook POST from `conn`, answers it `200` and closes it.
+priv fn answer_hook(move conn: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let stop = std.sys.Clock.now() + 2_000_000_000
+    loop {
+        let _ = try std.sys.Net.recv_upto(conn, mut buf, 65536)
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains("\r\n\r\n") {
+            let split = (try text.find("\r\n\r\n")).ok() ?? 0
+            let want = std.num.parse_u64(hook_header(text[0..split].clone(), "content-length")) ?? 0
+            if text.len() >= split + 4 + want { break }
+        }
+        if std.sys.Clock.now() > stop { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let reply = "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())
+    std.sys.Net.close_quiet(move conn)
+}
+
+/// A slow webhook endpoint on `listener`: holds each POST `hold_ms` before answering it, one at
+/// a time, for `wait_ms`. Returns how many POSTs it answered and how many arrived while it was
+/// holding another.
+priv fn slow_hooks(listener: std.os.Fd, hold_ms: u64, wait_ms: u64) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let answered = 0u64
+    let overlapping = 0u64
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        if std.tasks.scope_cancelled() || std.sys.Clock.now() > deadline { return (answered, overlapping) }
+        let r = try std.sys.Net.accept_nonblocking(listener)
+        match move r {
+            .Ok(conn) => {
+                std.sys.Clock.sleep(std.time.millis(hold_ms.to_i64()))
+                // Another POST to this host while this one is held.
+                let other = try std.sys.Net.accept_nonblocking(listener)
+                match move other {
+                    .Ok(c) => {
+                        overlapping += 1
+                        answered += 1
+                        answer_hook(move c)
+                    },
+                    .Err(_) => {},
+                }
+                answered += 1
+                answer_hook(move conn)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(5)),
+        }
+    }
+}
+
+test "adversarial: a slow webhook endpoint doesn't hold up another host's deliveries" {
+    provide { std.sys.Host } {
+        let (slow, slow_port) = hook_listener()?
+        defer std.sys.Net.close_quiet(move slow)
+        let (fast, fast_port) = hook_listener()?
+        defer std.sys.Net.close_quiet(move fast)
+        let slow_url = "http://127.0.0.1:${slow_port}/"
+        let fast_url = "http://127.0.0.1:${fast_port}/in"
+        let config = mcpx.WebhookConfig { anonymous: true, allow_http: true, allow_private: true, pre_verified: [slow_url.clone(), fast_url.clone()], min_ttl_ms: 1_000, retry_delays_ms: [100, 100], workers: 2 }
+        provide { tls.Unaudited, crypto.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks, mcpx.Sessions.Memory, mcpx.conformance.Fixtures, mcpx.Webhooks.Memory(config), std.Log.Null } {
+            // One client's subscriptions to the slow host, enough to keep every worker busy.
+            for p in ["a", "b", "c"] { assert subscribe_as("ip:203.0.113.1", "${slow_url}${p}", 100) == "" }
+            let secret = HOOK_SECRET
+            let (got, waited_ms, (answered, overlapping)) = scope {
+                let receiver = fork { slow_hooks(slow, 2_500, 8_000) }
+                let one = fork { mcpx.deliver_webhooks() }
+                let two = fork { mcpx.deliver_webhooks() }
+                defer std.tasks.Task.cancel(move one)
+                defer std.tasks.Task.cancel(move two)
+                // The slow host's first POSTs are in flight by now.
+                std.sys.Clock.sleep(std.time.millis(600))
+                assert subscribe_as("ip:203.0.113.2", fast_url, 100) == ""
+                let started = std.sys.Clock.now()
+                let got = receive_hooks(fast, secret, true, 0, 1, 4_000)
+                let waited_ms = (std.sys.Clock.now() - started) / 1_000_000
+                (got, waited_ms, std.tasks.Task.join_ok(move receiver))
+            }
+            assert got.len() == 1
+            // A tick and a check (200 ms) away, not behind the slow host's 2.5 s POSTs.
+            assert waited_ms < 1_000
+            assert answered >= 2
+            assert overlapping == 0
+        }
+    }
+}

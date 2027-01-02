@@ -183,7 +183,7 @@ pub fn mcpx.Client.stream_events(mut c: mcpx.Client, name: str, args: std.json.V
 
 /// The error of an `events/stream` the server answered with JSON.
 priv fn mcpx.stream_refused(status: u16, text: str) fails { mcpx.ClientError } {
-    let v = std.json.Value.parse(text) ?? fail mcpx.ClientError.Protocol { detail: "events/stream answered ${status}: ${text}" }
+    let v = std.json.Value.parse(text) ?? fail mcpx.ClientError.Protocol { detail: "events/stream answered ${status}: ${clip(text)}" }
     let e = v.get_view("error") ?? fail mcpx.ClientError.Protocol { detail: "events/stream answered ${status} without a stream" }
     fail mcpx.ClientError.Rpc { error: mcpx.error_of(e) }
 }
@@ -234,6 +234,8 @@ pub struct mcpx.FollowOptions {
     pub heartbeat_ms: u64 = 30_000
     /// The shortest wait between polls, whatever the server suggests.
     pub poll_floor_ms: u64 = 1_000
+    /// The longest wait between polls, whatever the server suggests (its `nextPollMs`).
+    pub poll_ceiling_ms: u64 = 60_000
     /// How many times in a row a dropped push stream is reconnected before giving up.
     pub max_reconnects: u64 = 10
 }
@@ -317,7 +319,14 @@ pub fn mcpx.Client.follow_events(mut c: mcpx.Client, name: str, args: std.json.V
             if !on(mcpx.EventSignal.Event { occurrence: o.clone() }) { return }
         }
         if r.has_more { continue }
-        let wait = if r.next_poll_ms > options.poll_floor_ms { r.next_poll_ms } else { options.poll_floor_ms }
+        let wait = mcpx.poll_wait(r.next_poll_ms, options)
         std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
     }
+}
+
+/// How long `follow_events` waits before the next poll: the server's `nextPollMs`, raised to
+/// `poll_floor_ms` and cut to `poll_ceiling_ms` (the ceiling wins when they cross).
+priv fn mcpx.poll_wait(next_poll_ms: u64, options: mcpx.FollowOptions) -> u64 {
+    let wait = if next_poll_ms > options.poll_floor_ms { next_poll_ms } else { options.poll_floor_ms }
+    if wait > options.poll_ceiling_ms { options.poll_ceiling_ms } else { wait }
 }

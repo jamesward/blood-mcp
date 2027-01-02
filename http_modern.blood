@@ -33,7 +33,11 @@ priv fn mcpx.respond_modern(move server: mcpx.Server, config: mcpx.HttpConfig, c
         if !principal.is_empty() { mcpx.Sessions.set_principal("", stream, principal) }
         mcpx.Sessions.set_ping(stream, ":\r\n\r\n", config.keep_alive_ms)
         track(table, conn, stream, .Modern)
-        let _ = jobs.send(Job.Modern { server: move server, stream, msg: msg.clone(), meta, streaming: true })
+        if jobs.try_send(Job.Modern { server: move server, stream, msg: msg.clone(), meta, streaming: true }).is_err() {
+            untrack(table, conn)
+            mcpx.Sessions.drop_stream(stream)
+            return respond_busy(msg.id)
+        }
         return respond_stream(stream)
     }
     // A request that may take long runs on a runner, and this worker waits for its answer: a
@@ -44,7 +48,11 @@ priv fn mcpx.respond_modern(move server: mcpx.Server, config: mcpx.HttpConfig, c
     if !principal.is_empty() { mcpx.Sessions.set_principal("", stream, principal) }
     track(table, conn, stream, .Waiting)
     if streams_messages(msg.method) {
-        let _ = jobs.send(Job.Modern { server: move server, stream, msg: msg.clone(), meta, streaming: false })
+        if jobs.try_send(Job.Modern { server: move server, stream, msg: msg.clone(), meta, streaming: false }).is_err() {
+            untrack(table, conn)
+            mcpx.Sessions.drop_stream(stream)
+            return respond_busy(msg.id)
+        }
         let until = std.sys.Clock.now() + config.keep_alive_ms * 1_000_000
         let answer = loop {
             if mcpx.Sessions.answer(stream) is .Some(a) { break Option<mcpx.Answer>.Some(a) }
@@ -246,7 +254,12 @@ priv fn mcpx.stream_events(server: mcpx.Server, config: mcpx.HttpConfig, conn: u
     let stream = mcpx.Sessions.open_stream("", .Events)
     mcpx.Sessions.set_ping(stream, ":\r\n\r\n", config.keep_alive_ms)
     track(table, conn, stream, .Modern)
-    let _ = jobs.send(Job.Push { start, id: msg.id.clone(), principal: principal.clone(), stream })
+    if jobs.try_send(Job.Push { start, id: msg.id.clone(), principal: principal.clone(), stream }).is_err() {
+        // Also stops counting it under `max_streams_per_client`.
+        untrack(table, conn)
+        mcpx.Sessions.drop_stream(stream)
+        return respond_busy(msg.id)
+    }
     respond_stream(stream)
 }
 

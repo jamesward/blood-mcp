@@ -37,7 +37,7 @@ What stays after comparing this package with Blood 0.0.30's `std.sig`, `pkg.sig`
 - `mcpx.skill_mime_type`: `std.mime.from_path` has no type for `.py` or `.ts`, and types `.sh` as `application/x-sh`, so skill scripts would be served as blobs instead of text; `mcp.skills` types only `SKILL.md`.
 - `mcpx.yaml_json`: `pkg/yaml` and `mcp.skills` don't convert YAML to JSON (`mcp.skills` only compares).
 - `mcpx.looks_like_ip`: `std.sys.IpAddr.parse` refuses the `ip:port` entries some proxies write in `X-Forwarded-For`, and `std.sys.SocketAddr.parse` needs brackets around IPv6.
-- Client OAuth: `mcpx.as_metadata` (`mcp.oauth.parse_auth_server_metadata` requires `authorization_endpoint` and S256 PKCE, which RFC 8414 lets a `client_credentials`-only server omit) and its 2025-03-26 default-endpoint fallback; `resource_matches` (`parse_protected_resource_metadata` matches exactly: 0.0.28's `protected_resource_metadata_candidates` lets the root metadata name the origin, but metadata named in `WWW-Authenticate` must name the MCP URL itself, and Cloudflare's workers-oauth-provider names its origin there for an endpoint under it; nor does it accept a parent path); the `client_credentials` form (`mcp.oauth` encodes only `authorization_code` and `refresh_token`); picking `client_secret_post` from the metadata; the scope choice (`select_scope` has no caller override or `offline_access`, and `merge_scopes` doesn't cap step-ups); `trim_slash` for the issuer comparison.
+- Client OAuth: `mcpx.as_metadata` (`mcp.oauth.parse_auth_server_metadata` requires `authorization_endpoint` and S256 PKCE, which RFC 8414 lets a `client_credentials`-only server omit) and its 2025-03-26 default-endpoint fallback; `resource_matches` (`parse_protected_resource_metadata` matches exactly; mcpx also accepts the origin or a parent path, but only from that resource's own RFC 9728 well-known URL, which is how Cloudflare's workers-oauth-provider names its origin in `WWW-Authenticate` for an endpoint under it); the `client_credentials` form (`mcp.oauth` encodes only `authorization_code` and `refresh_token`); picking `client_secret_post` from the metadata; the scope choice (`select_scope` has no caller override or `offline_access`, and `merge_scopes` doesn't cap step-ups); `trim_slash` for the issuer comparison; the trusted issuers (`OAuthConfig.authorization_servers`), the https-or-loopback rule for OAuth URLs and the private-address policy for OAuth requests (`mcp.oauth` does no I/O).
 - Server auth: `mcpx.resource_metadata` and `resource_metadata_url` (`mcp.oauth` parses Protected Resource Metadata but doesn't encode it, and drops the resource's query from its URL); `mcpx.same_resource` (`mcp.oauth.canonical_resource_uri` doesn't compare, and fails on non-URL audiences; hey3d uses it); `path_of` (`auth.blood`, the route of the metadata URL); `mcpx.authorize`'s `Bearer` parsing (`http.bearer_token` takes a server request, not header text, and can't tell a missing header from a bad one); `quoted` (`std.text.fmt_quoted` writes control bytes as `\xHH`, which isn't an RFC 9110 quoted-string, and `mcp.oauth` has no writer).
 - `mcpx.canonical_json`: `std.json` has no canonical encoding; `mcp.events` doesn't derive subscription ids. `mcpx.json_same`: `std.json` has no order-independent equality.
 - `mcpx.wall_ms`: the package's times and limits are milliseconds, and `std.time.wall_ns` is nanoseconds; ghskills uses it.
@@ -77,3 +77,24 @@ TESTCONTAINERS_REQUIRED=1 MCP_CONFORMANCE_CLIENT=/tmp/mcp-conformance-client blo
 ## Maintenance routine
 
 `.factory/MAINTENANCE.md`, run by a scheduled routine.
+
+## Hostile input
+
+Reviewed adversarially in 2027-01 (`adversarial_tests.blood` and `adversarial_{client,server,state}_tests.blood` hold the regressions). What the next change must keep:
+
+- Never slice a `str` at a fixed byte offset taken from a peer's text (`Authorization`, `Accept`, URLs): check `is_char_boundary` first. A split character is a hard `utf8_boundary` trap that takes down a worker or the reactor.
+- `WebhookConfig.pre_verified` entries match at a URL boundary (`/`, `?`, `#` or the end), never as a bare string prefix.
+- A skill file URI from a server has no `.` or `..` segment (also a trailing one) and no backslash.
+- Webhook callbacks never follow redirects, and pkg/http's address filter (private, loopback, link-local, metadata) stays on; `allow_private` and `allow_http` default to false.
+- Secrets and MACs compare with `std.crypto.ct_eq`; a webhook secret is never logged.
+- Tasks that expire without being polled are swept when a new task is stored. Tasks are capped (`Server.max_tasks`, `max_tasks_per_client`) and bound to their principal.
+- A client secret goes only to an issuer in `OAuthConfig.authorization_servers` (`"*"` is for tests and the conformance client). OAuth URLs are https or loopback http. OAuth requests reach private addresses only when the MCP server is local or the issuer is listed by name. Peer bodies quoted in `ClientError` are cut at 512 bytes.
+- `ClientConfig.timeout_ms` bounds every request exchange; the SSE `retry` the client honors and `nextPollMs` are capped.
+- `requestState`'s MAC covers the caller, method, target and issue time, and expires after `Server.request_state_ttl_ms`.
+- The stream-runner queue is bounded (`HttpConfig.max_queued_jobs`; full answers 503 and undoes the request's stream), and so are a session's streams (`SessionLimits.max_streams`). A 2026-07-28 job whose client has gone is dropped before its handler runs.
+- With `auth`, `check_head` refuses a request without a Bearer `Authorization` before its body is read.
+- `initialize` at `max_sessions` evicts only a session of the same client, else answers 503.
+- Introspection answers are cached only under the token's SHA-256, and at most `IntrospectionConfig.max_concurrent` calls run at once.
+- Webhook workers take turns between clients, with at most `WebhookConfig.max_in_flight_per_host` POSTs on one host.
+
+Still open (areas only; the details are in a private issue): the HTTP server can't tell anonymous clients apart without a principal or trusted proxy (pkg/http 0.0.30 exposes no peer address), so they share one key for `max_streams_per_client` and `max_sessions` eviction; several bookkeeping maps are unbounded; the findings rated low.

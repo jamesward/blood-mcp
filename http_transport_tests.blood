@@ -460,10 +460,11 @@ test "http: more than 64 workers all run: 90 open streams leave a request a work
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         let (opened, answer, ms) = scope {
-            let server = fork { mcpx.serve_http_with(mcpx.conformance.server(), mcpx.HttpConfig { path: "/mcp", workers: 100 }, .None, listener) }
+            let server = fork { mcpx.serve_http_with(mcpx.conformance.server(), mcpx.HttpConfig { path: "/mcp", workers: 100, sessions: mcpx.SessionLimits { max_streams: 100 } }, .None, listener) }
             defer std.tasks.Task.cancel(move server)
             let session = session_of(post(port, ACCEPT_BOTH, INIT))
-            // Ninety standalone streams, each holding a worker while it's open.
+            // Ninety standalone streams, each holding a worker while it's open (past the default
+            // `max_streams` of one session).
             let streams = Vec.new_linear<std.os.Fd>()
             errdefer close_all(move streams)
             let opened: u64 = 0
