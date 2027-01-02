@@ -34,6 +34,15 @@ pub struct mcpx.Server {
     /// `mcpx.Servers` layer that serves many endpoints sets it (to a repository, say), so that
     /// its `mcpx.Resources.read` can find the bytes of a stored skill file.
     pub endpoint: str = ""
+    /// How long a signed `requestState` stays valid after the server issues it (2026-07-28
+    /// multi-round requests); `0` is no limit.
+    pub request_state_ttl_ms: u64 = 600_000
+    /// The most tasks the server holds at once, live or finished (until their `task_ttl_ms`
+    /// ends), and the most one identified client holds (see `mcpx.client_key`). Clients
+    /// nothing identifies share `mcpx.ANONYMOUS_CLIENT`, which only `max_tasks` bounds. `0` is
+    /// no limit.
+    pub max_tasks: u64 = 10_000
+    pub max_tasks_per_client: u64 = 100
 }
 
 /// Everything a server needs while it answers.

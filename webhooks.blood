@@ -5,7 +5,10 @@
 /// Subscriptions live in memory (`mcpx.Webhooks.Memory`), with short TTLs: after a restart a
 /// client's next refresh resubscribes it from its cursor. `mcpx.serve_http` runs the deliveries
 /// on `mcpx.WebhookConfig.workers` workers of its own: each check reads the event type with
-/// `mcpx.Events.check`, and each subscription's messages go out in order, one at a time.
+/// `mcpx.Events.check`, and each subscription's messages go out in order, one at a time. Workers
+/// take turns between the clients that subscribed, and POST to one host at most
+/// `max_in_flight_per_host` at a time, so one client's backlog or one slow endpoint doesn't hold
+/// up the others.
 namespace mcpx
 
 /// How a server delivers webhooks.
@@ -55,6 +58,10 @@ pub struct mcpx.WebhookConfig {
     pub probe_after_ms: u64 = 60_000
     /// How many deliveries run at once.
     pub workers: u64 = 4
+    /// The most POSTs in flight to one host (the callback URL's host and port) at once, so a
+    /// slow endpoint holds up at most that many workers while other hosts' deliveries wait. `0`
+    /// is no limit.
+    pub max_in_flight_per_host: u64 = 1
 }
 
 /// SEP-3415's limit for a delivery body.
@@ -174,6 +181,8 @@ priv struct Hook {
     chatgpt: bool = false
     /// Event deliveries carry the `eventId` as their `webhook-id`.
     event_ids: bool = false
+    /// When a worker last took work for it (monotonic ns), to take turns within a client.
+    taken_at: u64 = 0
 }
 
 priv struct HookState {
@@ -183,12 +192,16 @@ priv struct HookState {
     /// Verification POSTs per host (wall ms).
     verifications: Map<str, Vec<u64>> = Map.new()
     generation: u64 = 0
+    /// POSTs in flight, by host (see `mcpx.delivery_host`).
+    in_flight: Map<str, u64> = Map.new()
+    /// The client a worker last took work for: the next turn goes to the one after it.
+    last_client: str = ""
 }
 
 /// A piece of work a worker took.
 priv enum HookJob {
     Check { id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, client: str, position: Option<str> }
-    Post { id: str, generation: u64, url: str, secrets: Vec<str>, message: Outgoing }
+    Post { id: str, generation: u64, url: str, secrets: Vec<str>, message: Outgoing, host: str }
 }
 
 /// How a POST went.
@@ -251,7 +264,7 @@ pub layer mcpx.Webhooks.Memory(config: mcpx.WebhookConfig): mcpx.Webhooks needs 
         let .Some(j) = job else { return false }
         match j {
             .Check { id, generation, name, arguments, principal, client, position } => mcpx.run_check(config, state, id, generation, name, arguments, principal, client, position),
-            .Post { id, generation, url, secrets, message } => mcpx.run_post(config, state, id, generation, url, secrets, message),
+            .Post { id, generation, url, secrets, message, host } => mcpx.run_post(config, state, id, generation, url, secrets, message, host),
         }
         true
     }
@@ -643,42 +656,81 @@ priv fn mcpx.failure_reason(e: http.ClientError) -> mcp.events.WebhookErrorCateg
     }
 }
 
+/// Where a POST to `url` goes, for the limit per host: its host and port.
+pub fn mcpx.delivery_host(url: str) -> str {
+    let u = (try std.url.parse(url)).ok() ?? return url.clone()
+    let port = u.port ?? (if u.scheme == "http" { 80u16 } else { 443u16 })
+    "${u.host}:${port}"
+}
+
+/// Of the due work `candidates` (client, subscription id, when its subscription was last
+/// taken), the one to take after a turn for `last`: the first client after `last` in order
+/// (wrapping around), and its subscription taken longest ago.
+pub fn mcpx.next_turn(candidates: Vec<(str, str, u64)>, last: str) -> Option<str> {
+    let after: Option<str> = .None
+    let first: Option<str> = .None
+    for (client, _, _) in candidates {
+        let lowest = match first { .Some(f) => client < f, .None => true }
+        if lowest { first = .Some(client.clone()) }
+        let next = client > last && match after { .Some(a) => client < a, .None => true }
+        if next { after = .Some(client.clone()) }
+    }
+    let who = after ?? first ?? return .None
+    let best: Option<(str, u64)> = .None
+    for (client, id, taken) in candidates {
+        if client != who { continue }
+        if best is .Some((_, t)) && t <= taken { continue }
+        best = .Some((id.clone(), taken))
+    }
+    match best {
+        .Some((id, _)) => .Some(id),
+        .None => .None,
+    }
+}
+
 /// Takes the next due piece of work, marking its subscription busy, and ends subscriptions that
-/// expired.
+/// expired. Clients take turns, and a POST to a host with `max_in_flight_per_host` POSTs in
+/// flight waits.
 priv fn mcpx.take_job(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>) -> Option<HookJob> needs { std.Log, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let wall = mcpx.wall_ms()
     std.sync.Shared.with_mutex(state) { mut s =>
         let expired: Vec<str> = []
-        let picked: Option<str> = .None
+        let due: Vec<(str, str, u64)> = []
         for k in s.hooks.keys_view() {
             let .Some(h) = s.hooks.get_view(k) else { continue }
             if wall >= h.refresh_before {
                 if !h.busy { expired.push(k.clone()) }
                 continue
             }
-            if h.busy || picked.is_some() { continue }
+            if h.busy { continue }
             if !h.queue.is_empty() {
                 let head = h.queue[0].clone()
-                let due = if h.active { head.next_at <= now } else { h.probe_at <= now }
-                if due { picked = .Some(k.clone()) }
+                let ready = if h.active { head.next_at <= now } else { h.probe_at <= now }
+                let host = mcpx.delivery_host(h.url)
+                let room = config.max_in_flight_per_host == 0 || (s.in_flight.get_cloned(host) ?? 0) < config.max_in_flight_per_host
+                if ready && room { due.push((h.client.clone(), k.clone(), h.taken_at)) }
             } else if h.next_check <= now {
-                picked = .Some(k.clone())
+                due.push((h.client.clone(), k.clone(), h.taken_at))
             }
         }
         for k in expired {
             std.Log.log(.Info, "mcpx.webhooks", "Webhook subscription expired", [.Str("subscription_id", k)])
             let _ = s.hooks.remove(k)
         }
-        let .Some(id) = picked else { return Option<HookJob>.None }
+        let .Some(id) = mcpx.next_turn(due, s.last_client) else { return Option<HookJob>.None }
         let .Some(h) = s.hooks.remove(id) else { return Option<HookJob>.None }
         h.busy = true
+        h.taken_at = now
+        s.last_client = h.client.clone()
         let job = if h.queue.is_empty() {
             HookJob.Check { id: id.clone(), generation: h.generation, name: h.name.clone(), arguments: h.arguments.clone(), principal: h.principal.clone(), client: h.client.clone(), position: h.position.clone() }
         } else {
             let secrets: Vec<str> = [h.secret.clone()]
             if !h.previous.is_empty() && h.previous_until > wall { secrets.push(h.previous.clone()) }
-            HookJob.Post { id: id.clone(), generation: h.generation, url: h.url.clone(), secrets, message: h.queue[0].clone() }
+            let host = mcpx.delivery_host(h.url)
+            s.in_flight.insert(host.clone(), (s.in_flight.get_cloned(host) ?? 0) + 1)
+            HookJob.Post { id: id.clone(), generation: h.generation, url: h.url.clone(), secrets, message: h.queue[0].clone(), host }
         }
         s.hooks.insert(id.clone(), h)
         Option<HookJob>.Some(job)
@@ -733,10 +785,12 @@ priv fn mcpx.run_check(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sy
 }
 
 /// POSTs a subscription's next message and records how it went.
-priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, url: str, secrets: Vec<str>, message: Outgoing) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } {
+priv fn mcpx.run_post(config: mcpx.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, url: str, secrets: Vec<str>, message: Outgoing, host: str) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Dns } {
     let outcome = mcpx.post_webhook(config, url, id, secrets, message.webhook_id, message.body, message.kind, message.attempts + 1)
     let wall = mcpx.wall_ms()
     std.sync.Shared.with_mutex(state) { mut s =>
+        let flying = s.in_flight.get_cloned(host) ?? 0
+        if flying > 1 { s.in_flight.insert(host.clone(), flying - 1) } else { let _ = s.in_flight.remove(host) }
         let .Some(h) = s.hooks.remove(id) else { return }
         if h.generation != generation || h.queue.is_empty() {
             s.hooks.insert(id.clone(), h)

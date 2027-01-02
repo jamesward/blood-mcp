@@ -105,11 +105,13 @@ test "modern: logs only with a requested level, filtered by it" {
 
 test "modern: request state signing" {
     let key = [7u8; 32]
-    let signed = mcpx.sign_state(key, "round-1")
-    assert mcpx.verify_state(key, signed) == .Some("round-1")
-    assert mcpx.verify_state([8u8; 32], signed) == .None
-    assert mcpx.verify_state(key, "cm91bmQtMQ.AAAA") == .None
-    assert mcpx.verify_state(key, "garbage") == .None
+    let scope = mcpx.StateScope { method: "tools/call", target: "t" }
+    let signed = mcpx.sign_state(key, scope, "round-1", 1_000)
+    assert mcpx.verify_state(key, scope, signed, 1_000, 600_000) == .Some("round-1")
+    assert mcpx.verify_state([8u8; 32], scope, signed, 1_000, 600_000) == .None
+    assert mcpx.verify_state(key, scope, "cm91bmQtMQ.1000.AAAA", 1_000, 600_000) == .None
+    assert mcpx.verify_state(key, scope, "cm91bmQtMQ.AAAA", 1_000, 600_000) == .None
+    assert mcpx.verify_state(key, scope, "garbage", 1_000, 600_000) == .None
 }
 
 test "modern: header value encoding" {

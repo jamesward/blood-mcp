@@ -44,6 +44,9 @@ pub struct mcpx.Ctx {
     pub client: str = "anonymous"
     /// The answering server's `mcpx.Server.endpoint`.
     pub endpoint: str = ""
+    /// The server's task limits, for `mcpx.start_task` (see `mcpx.Server.max_tasks`).
+    pub max_tasks: u64 = 10_000
+    pub max_tasks_per_client: u64 = 100
 }
 
 pub shareable service mcpx.Tools {
